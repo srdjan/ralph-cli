@@ -1,8 +1,13 @@
 # ralph-cli
 
-Autonomous loop engine for AI agent orchestration (extracted from macbox).
+Autonomous agent loop engine for PRD-driven development. Extracted from [macbox](https://github.com/srdjan/macbox).
 
-Ralph orchestrates PRD-driven development with quality gates, multi-agent collaboration, and approval workflows.
+Ralph iterates over user stories in a PRD, dispatching each to an AI agent running inside a macbox sandbox. Quality gates run after each iteration. Stories that pass all gates are committed and marked done. The loop continues until all stories pass or the iteration limit is reached.
+
+## Requirements
+
+- [macbox](https://github.com/srdjan/macbox) installed and on PATH
+- [Deno](https://deno.land/) (for running from source)
 
 ## Installation
 
@@ -10,28 +15,115 @@ Ralph orchestrates PRD-driven development with quality gates, multi-agent collab
 deno install -A -n ralph https://raw.githubusercontent.com/srdjan/ralph-cli/main/src/main.ts
 ```
 
-## Usage
-
-Ralph requires [macbox](https://github.com/srdjan/macbox) to be installed.
+Or compile a standalone binary:
 
 ```bash
-# Run Ralph with a PRD file
-ralph prd.json --gate "typecheck:deno check src/main.ts"
-
-# Run with a prompt
-ralph --prompt "Add a search endpoint to the API"
+git clone https://github.com/srdjan/ralph-cli.git
+cd ralph-cli
+deno task compile
 ```
 
-## Features
+## Usage
 
-- PRD-driven development with user stories
-- Quality gates (typecheck, test, lint)
-- Multi-agent collaboration (brainstorm → plan → execute → AAR)
-- Pause/resume capability
-- Approval workflows
-- Completion signal detection
+Ralph takes a positional argument: either a prompt string or a path to a `prd.json` file.
+
+```bash
+# Run with a PRD file and quality gates
+ralph prd.json --gate "typecheck:deno check src/main.ts" --gate "test:deno test -A"
+
+# Run with a free-form prompt (creates a single-story PRD)
+ralph "Add a search endpoint to the API"
+
+# Resume a paused run
+ralph --resume --worktree ralph-1
+
+# With macbox sandbox options
+ralph prd.json --preset fullstack-typescript --block-network
+```
+
+### Flags
+
+```
+ralph <prompt|prd.json> [options]
+
+  --gate "name:cmd"         Quality gate (repeatable, comma-separated)
+  --max-iterations <n>      Max loop iterations (default: 10)
+  --max-failures <n>        Max consecutive failures before requesting human input
+  --no-commit               Skip auto-commit on story pass
+  --require-approval        Require human approval before committing
+  --resume                  Resume a previous run (requires --worktree)
+  --worktree <name>         Named worktree
+  --branch <ref>            Git ref for new worktrees (default: HEAD)
+  --preset <name>           macbox preset to apply
+  --profile <name>          macbox profile(s) to compose
+  --cmd <path>              Override agent executable
+  --block-network           Disable network in sandbox
+  --block-exec              Disable subprocess execution in sandbox
+  --repo <path>             Repository path
+  --base <path>             Base directory for worktrees
+  --json                    Output final state as JSON
+```
+
+### PRD format
+
+```json
+{
+  "project": "my-project",
+  "description": "Project description",
+  "userStories": [
+    {
+      "id": "US-001",
+      "title": "Add search endpoint",
+      "description": "Create a GET /search endpoint that queries the database",
+      "acceptanceCriteria": [
+        "Endpoint returns 200 with results",
+        "Supports query parameter for search term"
+      ],
+      "priority": 1
+    }
+  ]
+}
+```
+
+## How it works
+
+1. Ralph creates a git worktree for isolation
+2. Selects the highest-priority incomplete story
+3. Builds a structured prompt with story details, progress history, and instructions
+4. Calls `macbox --prompt "..." --env "MACBOX_RALPH_ITERATION=1,..." <args>` as a subprocess
+5. Runs quality gates against the worktree
+6. If all gates pass: commits changes, marks story done, moves to next story
+7. If gates fail: retries with failure context in the next iteration
+8. Continues until all stories pass, max iterations reached, or human input requested
+
+### Multi-agent mode
+
+Ralph supports a brainstorm-clarify-plan-execute-AAR pipeline using two agents:
+
+- Agent A: brainstorms, plans, reviews (AAR)
+- Agent B: clarifies, executes, incorporates feedback
+
+Configure via PRD config:
+
+```json
+{
+  "multiAgent": {
+    "enabled": true,
+    "agentA": "claude",
+    "agentB": "codex"
+  }
+}
+```
+
+## Development
+
+```bash
+deno task test     # run tests (108 tests)
+deno task fmt      # format
+deno task lint     # lint
+deno task dev      # run from source
+```
 
 ## License
 
 MIT
-
