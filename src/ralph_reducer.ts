@@ -9,7 +9,7 @@ import type {
   Story,
 } from "./ralph_types.ts";
 import { PHASE_ORDER, PHASE_TO_ROLE } from "./ralph_types.ts";
-import type { AgentKind } from "./agent.ts";
+import type { AgentKind } from "./ralph_types.ts";
 import { selectNextStory } from "./ralph.ts";
 import type { RalphThread } from "./ralph_thread.ts";
 import {

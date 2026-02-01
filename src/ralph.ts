@@ -18,9 +18,7 @@ import type {
 } from "./ralph_types.ts";
 import { defaultRalphConfig, PHASE_ORDER, PHASE_TO_ROLE } from "./ralph_types.ts";
 import { exec } from "./exec.ts";
-import { executeSandboxRun, type SandboxRunRequest } from "./sandbox_run.ts";
-import { defaultAgentCmd, type AgentKind } from "./agent.ts";
-import type { SessionCaps } from "./sessions.ts";
+import type { AgentKind } from "./ralph_types.ts";
 import { ensureDir } from "./fs.ts";
 import { pathJoin } from "./os.ts";
 import type { RalphThread, RalphEvent } from "./ralph_thread.ts";
@@ -406,24 +404,6 @@ This is phase "${phase}" of iteration ${iteration}.`;
 };
 
 // ---------------------------------------------------------------------------
-// Multi-agent agent command resolution
-// ---------------------------------------------------------------------------
-
-/** Resolve the base command for a specific agent role in multi-agent mode. */
-const resolvePhaseAgentCommand = (
-  phaseAgent: AgentKind,
-  multiConfig: MultiAgentConfig,
-): ReadonlyArray<string> => {
-  if (phaseAgent === multiConfig.agentA && multiConfig.cmdA) {
-    return [multiConfig.cmdA];
-  }
-  if (phaseAgent === multiConfig.agentB && multiConfig.cmdB) {
-    return [multiConfig.cmdB];
-  }
-  return defaultAgentCmd(phaseAgent, true);
-};
-
-// ---------------------------------------------------------------------------
 // I/O helpers
 // ---------------------------------------------------------------------------
 
@@ -498,37 +478,76 @@ const truncateProgress = (progress: string, maxEntries: number): string => {
 
 type AgentExecResult = { code: number; stdout?: string; stderr?: string };
 
-/** Execute the agent inside the sandbox. */
-export const executeAgentInSandbox = async (
+/** Resolve the --cmd override for a multi-agent phase. */
+const resolvePhaseCmd = (
+  phaseAgent: AgentKind,
+  multiConfig: MultiAgentConfig,
+): string | undefined => {
+  if (phaseAgent === multiConfig.agentA && multiConfig.cmdA) return multiConfig.cmdA;
+  if (phaseAgent === multiConfig.agentB && multiConfig.cmdB) return multiConfig.cmdB;
+  return undefined;
+};
+
+/** Execute an agent via macbox subprocess. */
+export const executeAgentViaMacbox = async (
   args: {
-    baseCommand: ReadonlyArray<string>;
     prompt: string;
-    worktreePath: string;
-    repoRoot: string;
-    gitCommonDir: string;
-    gitDir: string;
-    agent: AgentKind;
-    profiles?: ReadonlyArray<string>;
-    caps?: Partial<SessionCaps>;
-    env: Record<string, string>;
-    debug?: boolean;
+    macboxArgs: ReadonlyArray<string>;
+    env?: Readonly<Record<string, string>>;
+    cmdOverride?: string;
   },
 ): Promise<AgentExecResult> => {
-  const agentCmd = [...args.baseCommand, args.prompt];
-  return await executeSandboxRun({
-    worktreePath: args.worktreePath,
-    repoRoot: args.repoRoot,
-    gitCommonDir: args.gitCommonDir,
-    gitDir: args.gitDir,
-    agent: args.agent,
-    profiles: args.profiles,
-    caps: args.caps,
-    command: agentCmd,
-    env: args.env,
-    debug: args.debug,
-    capture: true,
-    stream: true,
-  });
+  const cliArgs: string[] = ["--prompt", args.prompt];
+
+  // Pass env vars via --env flag
+  if (args.env && Object.keys(args.env).length > 0) {
+    const envPairs = Object.entries(args.env)
+      .map(([k, v]) => `${k}=${v}`)
+      .join(",");
+    cliArgs.push("--env", envPairs);
+  }
+
+  // Copy macboxArgs, potentially overriding --cmd for multi-agent
+  if (args.cmdOverride) {
+    const filtered: string[] = [];
+    let skipNext = false;
+    for (const arg of args.macboxArgs) {
+      if (skipNext) { skipNext = false; continue; }
+      if (arg === "--cmd") { skipNext = true; continue; }
+      filtered.push(arg);
+    }
+    cliArgs.push("--cmd", args.cmdOverride, ...filtered);
+  } else {
+    cliArgs.push(...args.macboxArgs);
+  }
+
+  const child = new Deno.Command("macbox", {
+    args: cliArgs,
+    stdout: "piped",
+    stderr: "inherit",
+  }).spawn();
+
+  // Stream stdout to terminal while accumulating for return value
+  const chunks: Uint8Array[] = [];
+  const reader = child.stdout.getReader();
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    await Deno.stdout.write(value);
+  }
+
+  const status = await child.status;
+  const totalLen = chunks.reduce((acc, c) => acc + c.length, 0);
+  const merged = new Uint8Array(totalLen);
+  let offset = 0;
+  for (const c of chunks) {
+    merged.set(c, offset);
+    offset += c.length;
+  }
+  const stdout = new TextDecoder().decode(merged);
+
+  return { code: status.code, stdout };
 };
 
 /** Execute a quality gate command in the worktree. */
@@ -579,14 +598,7 @@ export type RalphRunArgs = {
   readonly config: RalphConfig;
   readonly worktreePath: string;
   readonly repoRoot: string;
-  readonly gitCommonDir: string;
-  readonly gitDir: string;
-  readonly agent: AgentKind;
-  readonly command?: ReadonlyArray<string>;
-  readonly profiles?: ReadonlyArray<string>;
-  readonly caps?: Partial<SessionCaps>;
-  readonly env?: Record<string, string>;
-  readonly debug?: boolean;
+  readonly macboxArgs: ReadonlyArray<string>;
 };
 
 /** Signal set by SIGINT handler to pause the loop. */
@@ -600,14 +612,9 @@ const runLoop = async (
   thread: RalphThread,
   args: RalphRunArgs,
 ): Promise<RalphState> => {
-  const { config, worktreePath, repoRoot, gitCommonDir, gitDir, agent, debug } = args;
+  const { config, worktreePath, macboxArgs } = args;
   const ralphDir = pathJoin(worktreePath, ".macbox", "ralph");
   await ensureDir(ralphDir);
-
-  const baseCommand = args.command ?? defaultAgentCmd(agent, true);
-  if (baseCommand.length === 0) {
-    throw new Error("ralph: no agent command configured (use a preset or --cmd)");
-  }
 
   const prdPath = args.prdPath ?? pathJoin(worktreePath, "prd.json");
   // Write the working copy of prd.json if it does not exist at the expected location
@@ -681,32 +688,25 @@ const runLoop = async (
             iteration,
           }));
 
-          // Resolve command for this agent
-          const phaseBaseCommand = resolvePhaseAgentCommand(phaseAgent, config.multiAgent);
+          // Resolve --cmd override for this agent (multi-agent may use different executables)
+          const cmdOverride = resolvePhaseCmd(phaseAgent, config.multiAgent);
 
-          // Build sandbox env
-          const env: Record<string, string> = { ...(args.env ?? {}) };
+          // Build env vars for this phase
+          const env: Record<string, string> = {};
           env["MACBOX_RALPH_ITERATION"] = String(iteration);
           env["MACBOX_RALPH_STORY_ID"] = story.id;
           env["MACBOX_RALPH_MAX_ITERATIONS"] = String(config.maxIterations);
           env["MACBOX_RALPH_PHASE"] = phase;
           env["MACBOX_RALPH_ROLE"] = role!;
 
-          // Execute agent
+          // Execute agent via macbox subprocess
           let agentResult: AgentExecResult;
           try {
-            agentResult = await executeAgentInSandbox({
-              baseCommand: phaseBaseCommand,
+            agentResult = await executeAgentViaMacbox({
               prompt,
-              worktreePath,
-              repoRoot,
-              gitCommonDir,
-              gitDir,
-              agent: phaseAgent,
-              profiles: args.profiles,
-              caps: args.caps,
+              macboxArgs,
               env,
-              debug,
+              cmdOverride,
             });
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
@@ -779,27 +779,19 @@ const runLoop = async (
           iteration,
         }));
 
-        // Build sandbox env
-        const env: Record<string, string> = { ...(args.env ?? {}) };
+        // Build env vars for this iteration
+        const env: Record<string, string> = {};
         env["MACBOX_RALPH_ITERATION"] = String(iteration);
         env["MACBOX_RALPH_STORY_ID"] = story.id;
         env["MACBOX_RALPH_MAX_ITERATIONS"] = String(config.maxIterations);
 
-        // Execute agent
+        // Execute agent via macbox subprocess
         let agentResult: AgentExecResult;
         try {
-          agentResult = await executeAgentInSandbox({
-            baseCommand,
+          agentResult = await executeAgentViaMacbox({
             prompt,
-            worktreePath,
-            repoRoot,
-            gitCommonDir,
-            gitDir,
-            agent,
-            profiles: args.profiles,
-            caps: args.caps,
+            macboxArgs,
             env,
-            debug,
           });
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
@@ -1050,7 +1042,6 @@ const runLoop = async (
 export const runRalphLoop = async (args: RalphRunArgs): Promise<RalphState> => {
   const thread = createThread(args.prd, args.config, {
     worktreePath: args.worktreePath,
-    agent: args.agent,
   });
   return runLoop(thread, args);
 };

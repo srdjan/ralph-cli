@@ -1,14 +1,14 @@
 import { assert } from "./testutil.ts";
-import { determineNextStep } from "../ralph_reducer.ts";
-import type { RalphIntent, PhasePromptFn } from "../ralph_reducer.ts";
+import { determineNextStep } from "../src/ralph_reducer.ts";
+import type { RalphIntent, PhasePromptFn } from "../src/ralph_reducer.ts";
 import {
   appendEvent,
   createThread,
   mkEvent,
-} from "../ralph_thread.ts";
-import type { RalphThread } from "../ralph_thread.ts";
-import type { MultiAgentPhase, Prd, RalphConfig, Story } from "../ralph_types.ts";
-import { defaultRalphConfig } from "../ralph_types.ts";
+} from "../src/ralph_thread.ts";
+import type { RalphThread } from "../src/ralph_thread.ts";
+import type { MultiAgentPhase, Prd, RalphConfig, Story } from "../src/ralph_types.ts";
+import { defaultRalphConfig } from "../src/ralph_types.ts";
 
 // ---------------------------------------------------------------------------
 // Helpers

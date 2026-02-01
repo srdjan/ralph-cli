@@ -1,7 +1,7 @@
 // Ralph autonomous loop types.
 // No runtime logic - only type exports and defaults.
 
-import type { AgentKind } from "./agent.ts";
+export type AgentKind = "claude" | "codex" | "custom";
 
 // ---------------------------------------------------------------------------
 // Multi-agent orchestration types

@@ -6,9 +6,9 @@ import {
   validatePrd,
   parseRalphConfig,
   buildPrompt,
-} from "../ralph.ts";
-import type { Prd, Story } from "../ralph_types.ts";
-import { defaultRalphConfig } from "../ralph_types.ts";
+} from "../src/ralph.ts";
+import type { Prd, Story } from "../src/ralph_types.ts";
+import { defaultRalphConfig } from "../src/ralph_types.ts";
 
 // ---------------------------------------------------------------------------
 // selectNextStory

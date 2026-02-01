@@ -18,10 +18,10 @@ import {
   lastCompletedPhase,
   nextPhase,
   phaseCompletionCount,
-} from "../ralph_thread.ts";
-import type { RalphThread } from "../ralph_thread.ts";
-import type { Prd, RalphConfig, Story } from "../ralph_types.ts";
-import { defaultRalphConfig } from "../ralph_types.ts";
+} from "../src/ralph_thread.ts";
+import type { RalphThread } from "../src/ralph_thread.ts";
+import type { Prd, RalphConfig, Story } from "../src/ralph_types.ts";
+import { defaultRalphConfig } from "../src/ralph_types.ts";
 
 // ---------------------------------------------------------------------------
 // Helpers
