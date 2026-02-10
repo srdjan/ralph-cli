@@ -15,7 +15,6 @@ import {
   lastEventOfType,
   nextPhase,
   phaseCompletionCount,
-  threadToConfig,
   threadToPrd,
 } from "./ralph_thread.ts";
 import type { Prd } from "./ralph_types.ts";

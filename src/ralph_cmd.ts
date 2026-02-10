@@ -8,16 +8,17 @@ import { ensureDir, ensureGitignoreInmacbox } from "./fs.ts";
 import { nextWorktreeName } from "./worktree_naming.ts";
 import { pathJoin } from "./os.ts";
 import {
-  runRalphLoop,
-  resumeRalphLoop,
+  clearPause,
+  forceStopActiveProcess,
   loadPrdFromFile,
   promptToPrd,
   requestPause,
-  clearPause,
+  resumeRalphLoop,
+  runRalphLoop,
 } from "./ralph.ts";
 import type { Prd, QualityGate, RalphConfig } from "./ralph_types.ts";
 import { defaultRalphConfig } from "./ralph_types.ts";
-import { loadThread, appendEvent, mkEvent, persistThread } from "./ralph_thread.ts";
+import { loadThread, mkEvent, persistThread } from "./ralph_thread.ts";
 import type { Exit } from "./main.ts";
 
 const asString = (v: string | boolean | undefined): string | undefined =>
@@ -38,6 +39,64 @@ const pathExists = async (p: string): Promise<boolean> => {
   }
 };
 
+type PositionalInputResolution =
+  | { readonly kind: "prompt"; readonly prompt: string }
+  | { readonly kind: "prd_file"; readonly sourcePath: string };
+
+export const resolvePositionalInput = async (
+  positional: string,
+  wtPath: string,
+  cwd: string,
+): Promise<PositionalInputResolution> => {
+  if (!positional.endsWith(".json")) {
+    return { kind: "prompt", prompt: positional };
+  }
+  const wtCandidate = pathJoin(wtPath, positional);
+  const absCandidate = positional.startsWith("/") ? positional : pathJoin(cwd, positional);
+
+  if (await pathExists(wtCandidate)) {
+    return { kind: "prd_file", sourcePath: wtCandidate };
+  }
+  if (await pathExists(absCandidate)) {
+    return { kind: "prd_file", sourcePath: absCandidate };
+  }
+  throw new Error(`ralph: PRD file not found: ${positional}`);
+};
+
+export const readHumanInputResponse = async (
+  input: ReadableStream<Uint8Array> = Deno.stdin.readable,
+): Promise<string> => {
+  const decoder = new TextDecoder();
+  const reader = input.getReader();
+  const lines: string[] = [];
+  let pending = "";
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      pending += decoder.decode(value, { stream: true });
+
+      while (true) {
+        const nl = pending.indexOf("\n");
+        if (nl < 0) break;
+        const raw = pending.slice(0, nl);
+        pending = pending.slice(nl + 1);
+        const line = raw.replace(/\r$/, "");
+        if (line.trim() === ".") return lines.join("\n").trim();
+        lines.push(line);
+      }
+    }
+    pending += decoder.decode();
+  } finally {
+    reader.releaseLock();
+  }
+
+  const tail = pending.replace(/\r/g, "");
+  if (tail.length > 0) lines.push(tail);
+  return lines.join("\n").trim();
+};
+
 /** Parse --gate "name:cmd" flags into QualityGate array. */
 const parseGateFlags = (raw: string | boolean | undefined): QualityGate[] => {
   if (!raw || typeof raw !== "string") return [];
@@ -56,6 +115,8 @@ export const ralphCmd = async (argv: ReadonlyArray<string>): Promise<Exit> => {
   const resumeFlag = boolFlag(a.flags.resume, false);
   const requireApproval = boolFlag(a.flags["require-approval"], false);
   const maxFailuresFlag = asString(a.flags["max-failures"]);
+  const agentTimeoutFlag = asString(a.flags["agent-timeout-ms"]);
+  const gateTimeoutFlag = asString(a.flags["gate-timeout-ms"]);
 
   // Positional argument: prompt text or path to prd.json (optional when resuming)
   const positional = a._[0];
@@ -122,32 +183,19 @@ export const ralphCmd = async (argv: ReadonlyArray<string>): Promise<Exit> => {
       throw new Error("ralph: --resume without prompt requires prd.json in worktree");
     }
   } else if (positional) {
-    const isJsonInput = positional.endsWith(".json");
-    if (isJsonInput) {
-      const wtCandidate = pathJoin(wtPath, positional);
-      const absCandidate = positional.startsWith("/")
-        ? positional
-        : pathJoin(Deno.cwd(), positional);
-      let sourcePath: string | undefined;
-      if (await pathExists(wtCandidate)) {
-        sourcePath = wtCandidate;
-      } else if (await pathExists(absCandidate)) {
-        sourcePath = absCandidate;
-      }
-      if (sourcePath) {
-        prd = await loadPrdFromFile(sourcePath);
-        const wtPrefix = wtPath.endsWith("/") ? wtPath : `${wtPath}/`;
-        if (sourcePath === wtPath || sourcePath.startsWith(wtPrefix)) {
-          prdPath = sourcePath;
-        } else {
-          prdPath = pathJoin(wtPath, "prd.json");
-          await Deno.writeTextFile(prdPath, JSON.stringify(prd, null, 2) + "\n", { create: true });
-        }
+    const resolved = await resolvePositionalInput(positional, wtPath, Deno.cwd());
+    if (resolved.kind === "prd_file") {
+      const sourcePath = resolved.sourcePath;
+      prd = await loadPrdFromFile(sourcePath);
+      const wtPrefix = wtPath.endsWith("/") ? wtPath : `${wtPath}/`;
+      if (sourcePath === wtPath || sourcePath.startsWith(wtPrefix)) {
+        prdPath = sourcePath;
       } else {
-        prd = promptToPrd(positional);
+        prdPath = pathJoin(wtPath, "prd.json");
+        await Deno.writeTextFile(prdPath, JSON.stringify(prd, null, 2) + "\n", { create: true });
       }
     } else {
-      prd = promptToPrd(positional);
+      prd = promptToPrd(resolved.prompt);
     }
   } else {
     throw new Error("ralph: requires a prompt string or path to prd.json (or --resume)");
@@ -158,13 +206,13 @@ export const ralphCmd = async (argv: ReadonlyArray<string>): Promise<Exit> => {
   const maxIterations = maxIterationsFlag
     ? parseInt(maxIterationsFlag, 10)
     : defaultRalphConfig.maxIterations;
-  const commitOnPass = a.flags["no-commit"] !== undefined
-    ? false
-    : defaultRalphConfig.commitOnPass;
+  const commitOnPass = a.flags["no-commit"] !== undefined ? false : defaultRalphConfig.commitOnPass;
   const cliGates = parseGateFlags(a.flags.gate as string | boolean | undefined);
   const maxConsecutiveFailures = maxFailuresFlag
     ? parseInt(maxFailuresFlag, 10)
     : defaultRalphConfig.maxConsecutiveFailures;
+  const agentTimeoutMs = agentTimeoutFlag ? parseInt(agentTimeoutFlag, 10) : undefined;
+  const gateTimeoutMs = gateTimeoutFlag ? parseInt(gateTimeoutFlag, 10) : undefined;
 
   const ralphConfig: RalphConfig = {
     maxIterations: maxIterations > 0 ? maxIterations : defaultRalphConfig.maxIterations,
@@ -176,6 +224,8 @@ export const ralphCmd = async (argv: ReadonlyArray<string>): Promise<Exit> => {
     maxConsecutiveFailures: maxConsecutiveFailures && maxConsecutiveFailures > 0
       ? maxConsecutiveFailures
       : undefined,
+    agentTimeoutMs: agentTimeoutMs && agentTimeoutMs > 0 ? agentTimeoutMs : undefined,
+    gateTimeoutMs: gateTimeoutMs && gateTimeoutMs > 0 ? gateTimeoutMs : undefined,
   };
 
   // Print summary
@@ -186,11 +236,29 @@ export const ralphCmd = async (argv: ReadonlyArray<string>): Promise<Exit> => {
   if (ralphConfig.qualityGates.length > 0) {
     console.log(`  gates:          ${ralphConfig.qualityGates.map((g) => g.name).join(", ")}`);
   }
+  if (ralphConfig.agentTimeoutMs) {
+    console.log(`  agent-timeout:  ${ralphConfig.agentTimeoutMs}ms`);
+  }
+  if (ralphConfig.gateTimeoutMs) {
+    console.log(`  gate-timeout:   ${ralphConfig.gateTimeoutMs}ms`);
+  }
 
   // Install SIGINT handler for graceful pause
   clearPause();
+  let sigintCount = 0;
   const sigintHandler = () => {
-    console.error("\nralph: pause requested (will stop after current operation)");
+    sigintCount++;
+    if (sigintCount === 1) {
+      console.error("\nralph: pause requested (will stop after current operation)");
+      requestPause();
+      return;
+    }
+    const stopped = forceStopActiveProcess();
+    if (stopped) {
+      console.error("\nralph: force-stopping current subprocess");
+    } else {
+      console.error("\nralph: pause still pending (no active subprocess to stop)");
+    }
     requestPause();
   };
   Deno.addSignalListener("SIGINT", sigintHandler);
@@ -218,14 +286,17 @@ export const ralphCmd = async (argv: ReadonlyArray<string>): Promise<Exit> => {
           const context = (prevEv.data.context as string) ?? "";
           console.log(`ralph: human input requested: ${reason}`);
           if (context) console.log(`  context: ${context}`);
-          console.log("  Enter your response (press Enter when done):");
-          const buf = new Uint8Array(4096);
-          const n = await Deno.stdin.read(buf);
-          const response = n ? new TextDecoder().decode(buf.subarray(0, n)).trim() : "";
+          console.log("  Enter your response. End with a single '.' on its own line.");
+          const response = await readHumanInputResponse();
           const eventsWithoutCompleted = existingThread.events.slice(0, -1);
+          const lastPhase = eventsWithoutCompleted.findLast((e) => e.type === "phase_completed");
+          const humanInputData: Record<string, unknown> = { response };
+          if (typeof lastPhase?.data.phase === "string") {
+            humanInputData.resumeFromPhase = lastPhase.data.phase;
+          }
           const thread = {
             schema: "macbox.ralph.thread.v1" as const,
-            events: [...eventsWithoutCompleted, mkEvent("human_input_received", { response })],
+            events: [...eventsWithoutCompleted, mkEvent("human_input_received", humanInputData)],
           };
           await persistThread(ralphDir, thread);
         }

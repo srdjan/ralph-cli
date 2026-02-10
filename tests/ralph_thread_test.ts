@@ -1,25 +1,23 @@
 import { assert } from "./testutil.ts";
 import {
   appendEvent,
+  completedIterationCount,
+  consecutiveFailures,
   createThread,
+  currentIteration,
+  currentIterationPhases,
+  detectHumanInputRequest,
+  lastCompletedPhase,
+  lastEvent,
+  lastEventOfType,
   mkEvent,
+  nextPhase,
+  phaseCompletionCount,
   serializeForPrompt,
-  threadToConfig,
   threadToPrd,
   threadToProgress,
   threadToState,
-  completedIterationCount,
-  currentIteration,
-  consecutiveFailures,
-  detectHumanInputRequest,
-  lastEvent,
-  lastEventOfType,
-  currentIterationPhases,
-  lastCompletedPhase,
-  nextPhase,
-  phaseCompletionCount,
 } from "../src/ralph_thread.ts";
-import type { RalphThread } from "../src/ralph_thread.ts";
 import type { Prd, RalphConfig, Story } from "../src/ralph_types.ts";
 import { defaultRalphConfig } from "../src/ralph_types.ts";
 
@@ -71,7 +69,11 @@ Deno.test("createThread includes runArgs in data", () => {
 Deno.test("appendEvent is immutable", () => {
   const prd = mkPrd([mkStory("US-001", 1, false)]);
   const thread = createThread(prd, testConfig);
-  const newEvent = mkEvent("iteration_started", { iteration: 1, storyId: "US-001", storyTitle: "Story US-001" });
+  const newEvent = mkEvent("iteration_started", {
+    iteration: 1,
+    storyId: "US-001",
+    storyTitle: "Story US-001",
+  });
   const updated = appendEvent(thread, newEvent);
 
   assert(thread.events.length === 1, "original unchanged");
@@ -136,10 +138,19 @@ Deno.test("threadToState derives correct RalphState from minimal thread", () => 
 Deno.test("threadToState derives iterations from event sequence", () => {
   const prd = mkPrd([mkStory("US-001", 1, false)]);
   let thread = createThread(prd, testConfig);
-  thread = appendEvent(thread, mkEvent("iteration_started", { iteration: 1, storyId: "US-001", storyTitle: "Story US-001" }));
-  thread = appendEvent(thread, mkEvent("agent_completed", { storyId: "US-001", exitCode: 0, stdout: "done" }));
+  thread = appendEvent(
+    thread,
+    mkEvent("iteration_started", { iteration: 1, storyId: "US-001", storyTitle: "Story US-001" }),
+  );
+  thread = appendEvent(
+    thread,
+    mkEvent("agent_completed", { storyId: "US-001", exitCode: 0, stdout: "done" }),
+  );
   thread = appendEvent(thread, mkEvent("story_passed", { storyId: "US-001" }));
-  thread = appendEvent(thread, mkEvent("iteration_completed", { iteration: 1, storyId: "US-001", allGatesPassed: true }));
+  thread = appendEvent(
+    thread,
+    mkEvent("iteration_completed", { iteration: 1, storyId: "US-001", allGatesPassed: true }),
+  );
   thread = appendEvent(thread, mkEvent("thread_completed", { reason: "all_passed" }));
 
   const state = threadToState(thread);
@@ -171,9 +182,15 @@ Deno.test("threadToProgress returns empty string for no iterations", () => {
 Deno.test("threadToProgress includes iteration summaries", () => {
   const prd = mkPrd([mkStory("US-001", 1, false)]);
   let thread = createThread(prd, testConfig);
-  thread = appendEvent(thread, mkEvent("iteration_started", { iteration: 1, storyId: "US-001", storyTitle: "Story US-001" }));
+  thread = appendEvent(
+    thread,
+    mkEvent("iteration_started", { iteration: 1, storyId: "US-001", storyTitle: "Story US-001" }),
+  );
   thread = appendEvent(thread, mkEvent("agent_completed", { storyId: "US-001", exitCode: 0 }));
-  thread = appendEvent(thread, mkEvent("iteration_completed", { iteration: 1, storyId: "US-001", allGatesPassed: true }));
+  thread = appendEvent(
+    thread,
+    mkEvent("iteration_completed", { iteration: 1, storyId: "US-001", allGatesPassed: true }),
+  );
   const progress = threadToProgress(thread);
   assert(progress.includes("Iteration 1"), "expected iteration number");
   assert(progress.includes("US-001"), "expected story id");
@@ -194,9 +211,15 @@ Deno.test("serializeForPrompt produces XML for empty thread", () => {
 Deno.test("serializeForPrompt includes iteration data", () => {
   const prd = mkPrd([mkStory("US-001", 1, false)]);
   let thread = createThread(prd, testConfig);
-  thread = appendEvent(thread, mkEvent("iteration_started", { iteration: 1, storyId: "US-001", storyTitle: "Story US-001" }));
+  thread = appendEvent(
+    thread,
+    mkEvent("iteration_started", { iteration: 1, storyId: "US-001", storyTitle: "Story US-001" }),
+  );
   thread = appendEvent(thread, mkEvent("agent_completed", { storyId: "US-001", exitCode: 0 }));
-  thread = appendEvent(thread, mkEvent("iteration_completed", { iteration: 1, storyId: "US-001", allGatesPassed: true }));
+  thread = appendEvent(
+    thread,
+    mkEvent("iteration_completed", { iteration: 1, storyId: "US-001", allGatesPassed: true }),
+  );
   const xml = serializeForPrompt(thread);
   assert(xml.includes('n="1"'), "expected iteration number");
   assert(xml.includes('story="US-001"'), "expected story id");
@@ -206,9 +229,15 @@ Deno.test("serializeForPrompt truncates old iterations", () => {
   const prd = mkPrd([mkStory("US-001", 1, false)]);
   let thread = createThread(prd, testConfig);
   for (let i = 1; i <= 8; i++) {
-    thread = appendEvent(thread, mkEvent("iteration_started", { iteration: i, storyId: "US-001", storyTitle: "Story US-001" }));
+    thread = appendEvent(
+      thread,
+      mkEvent("iteration_started", { iteration: i, storyId: "US-001", storyTitle: "Story US-001" }),
+    );
     thread = appendEvent(thread, mkEvent("agent_completed", { storyId: "US-001", exitCode: 1 }));
-    thread = appendEvent(thread, mkEvent("iteration_completed", { iteration: i, storyId: "US-001", allGatesPassed: false }));
+    thread = appendEvent(
+      thread,
+      mkEvent("iteration_completed", { iteration: i, storyId: "US-001", allGatesPassed: false }),
+    );
   }
   const xml = serializeForPrompt(thread, { maxIterationHistory: 3 });
   assert(xml.includes('count="8"'), "expected total count");
@@ -236,10 +265,22 @@ Deno.test("completedIterationCount returns 0 for fresh thread", () => {
 
 Deno.test("completedIterationCount counts iteration_completed events", () => {
   let thread = createThread(mkPrd([mkStory("US-001", 1, false)]), testConfig);
-  thread = appendEvent(thread, mkEvent("iteration_started", { iteration: 1, storyId: "US-001", storyTitle: "" }));
-  thread = appendEvent(thread, mkEvent("iteration_completed", { iteration: 1, storyId: "US-001", allGatesPassed: true }));
-  thread = appendEvent(thread, mkEvent("iteration_started", { iteration: 2, storyId: "US-001", storyTitle: "" }));
-  thread = appendEvent(thread, mkEvent("iteration_completed", { iteration: 2, storyId: "US-001", allGatesPassed: false }));
+  thread = appendEvent(
+    thread,
+    mkEvent("iteration_started", { iteration: 1, storyId: "US-001", storyTitle: "" }),
+  );
+  thread = appendEvent(
+    thread,
+    mkEvent("iteration_completed", { iteration: 1, storyId: "US-001", allGatesPassed: true }),
+  );
+  thread = appendEvent(
+    thread,
+    mkEvent("iteration_started", { iteration: 2, storyId: "US-001", storyTitle: "" }),
+  );
+  thread = appendEvent(
+    thread,
+    mkEvent("iteration_completed", { iteration: 2, storyId: "US-001", allGatesPassed: false }),
+  );
   assert(completedIterationCount(thread) === 2, "expected 2");
 });
 
@@ -250,21 +291,38 @@ Deno.test("currentIteration returns 1 for fresh thread", () => {
 
 Deno.test("consecutiveFailures counts streak on same story", () => {
   let thread = createThread(mkPrd([mkStory("US-001", 1, false)]), testConfig);
-  thread = appendEvent(thread, mkEvent("iteration_completed", { iteration: 1, storyId: "US-001", allGatesPassed: false }));
-  thread = appendEvent(thread, mkEvent("iteration_completed", { iteration: 2, storyId: "US-001", allGatesPassed: false }));
+  thread = appendEvent(
+    thread,
+    mkEvent("iteration_completed", { iteration: 1, storyId: "US-001", allGatesPassed: false }),
+  );
+  thread = appendEvent(
+    thread,
+    mkEvent("iteration_completed", { iteration: 2, storyId: "US-001", allGatesPassed: false }),
+  );
   assert(consecutiveFailures(thread, "US-001") === 2, "expected 2 failures");
 });
 
 Deno.test("consecutiveFailures resets on success", () => {
   let thread = createThread(mkPrd([mkStory("US-001", 1, false)]), testConfig);
-  thread = appendEvent(thread, mkEvent("iteration_completed", { iteration: 1, storyId: "US-001", allGatesPassed: false }));
-  thread = appendEvent(thread, mkEvent("iteration_completed", { iteration: 2, storyId: "US-001", allGatesPassed: true }));
-  thread = appendEvent(thread, mkEvent("iteration_completed", { iteration: 3, storyId: "US-001", allGatesPassed: false }));
+  thread = appendEvent(
+    thread,
+    mkEvent("iteration_completed", { iteration: 1, storyId: "US-001", allGatesPassed: false }),
+  );
+  thread = appendEvent(
+    thread,
+    mkEvent("iteration_completed", { iteration: 2, storyId: "US-001", allGatesPassed: true }),
+  );
+  thread = appendEvent(
+    thread,
+    mkEvent("iteration_completed", { iteration: 3, storyId: "US-001", allGatesPassed: false }),
+  );
   assert(consecutiveFailures(thread, "US-001") === 1, "expected 1 failure after reset");
 });
 
 Deno.test("detectHumanInputRequest extracts reason", () => {
-  const result = detectHumanInputRequest("some output <request-input>need help</request-input> more");
+  const result = detectHumanInputRequest(
+    "some output <request-input>need help</request-input> more",
+  );
   assert(result === "need help", "expected reason");
 });
 
@@ -299,11 +357,54 @@ Deno.test("currentIterationPhases returns empty for fresh thread", () => {
 
 Deno.test("currentIterationPhases returns phase_completed events from current iteration", () => {
   let thread = createThread(mkPrd([mkStory("US-001", 1, false)]), testConfig);
-  thread = appendEvent(thread, mkEvent("iteration_started", { iteration: 1, storyId: "US-001", storyTitle: "Story US-001" }));
-  thread = appendEvent(thread, mkEvent("phase_started", { phase: "brainstorm", role: "agent_a", agent: "claude", storyId: "US-001", iteration: 1 }));
-  thread = appendEvent(thread, mkEvent("phase_completed", { phase: "brainstorm", role: "agent_a", agent: "claude", storyId: "US-001", iteration: 1, exitCode: 0, stdout: "ideas" }));
-  thread = appendEvent(thread, mkEvent("phase_started", { phase: "clarify", role: "agent_b", agent: "codex", storyId: "US-001", iteration: 1 }));
-  thread = appendEvent(thread, mkEvent("phase_completed", { phase: "clarify", role: "agent_b", agent: "codex", storyId: "US-001", iteration: 1, exitCode: 0, stdout: "questions" }));
+  thread = appendEvent(
+    thread,
+    mkEvent("iteration_started", { iteration: 1, storyId: "US-001", storyTitle: "Story US-001" }),
+  );
+  thread = appendEvent(
+    thread,
+    mkEvent("phase_started", {
+      phase: "brainstorm",
+      role: "agent_a",
+      agent: "claude",
+      storyId: "US-001",
+      iteration: 1,
+    }),
+  );
+  thread = appendEvent(
+    thread,
+    mkEvent("phase_completed", {
+      phase: "brainstorm",
+      role: "agent_a",
+      agent: "claude",
+      storyId: "US-001",
+      iteration: 1,
+      exitCode: 0,
+      stdout: "ideas",
+    }),
+  );
+  thread = appendEvent(
+    thread,
+    mkEvent("phase_started", {
+      phase: "clarify",
+      role: "agent_b",
+      agent: "codex",
+      storyId: "US-001",
+      iteration: 1,
+    }),
+  );
+  thread = appendEvent(
+    thread,
+    mkEvent("phase_completed", {
+      phase: "clarify",
+      role: "agent_b",
+      agent: "codex",
+      storyId: "US-001",
+      iteration: 1,
+      exitCode: 0,
+      stdout: "questions",
+    }),
+  );
   const phases = currentIterationPhases(thread);
   assert(phases.length === 2, `expected 2 phase_completed events, got ${phases.length}`);
   assert(phases[0].data.phase === "brainstorm", "first phase should be brainstorm");
@@ -313,12 +414,43 @@ Deno.test("currentIterationPhases returns phase_completed events from current it
 Deno.test("currentIterationPhases ignores phases from previous iterations", () => {
   let thread = createThread(mkPrd([mkStory("US-001", 1, false)]), testConfig);
   // Iteration 1
-  thread = appendEvent(thread, mkEvent("iteration_started", { iteration: 1, storyId: "US-001", storyTitle: "Story US-001" }));
-  thread = appendEvent(thread, mkEvent("phase_completed", { phase: "brainstorm", role: "agent_a", agent: "claude", storyId: "US-001", iteration: 1, exitCode: 0, stdout: "old" }));
-  thread = appendEvent(thread, mkEvent("iteration_completed", { iteration: 1, storyId: "US-001", allGatesPassed: false }));
+  thread = appendEvent(
+    thread,
+    mkEvent("iteration_started", { iteration: 1, storyId: "US-001", storyTitle: "Story US-001" }),
+  );
+  thread = appendEvent(
+    thread,
+    mkEvent("phase_completed", {
+      phase: "brainstorm",
+      role: "agent_a",
+      agent: "claude",
+      storyId: "US-001",
+      iteration: 1,
+      exitCode: 0,
+      stdout: "old",
+    }),
+  );
+  thread = appendEvent(
+    thread,
+    mkEvent("iteration_completed", { iteration: 1, storyId: "US-001", allGatesPassed: false }),
+  );
   // Iteration 2
-  thread = appendEvent(thread, mkEvent("iteration_started", { iteration: 2, storyId: "US-001", storyTitle: "Story US-001" }));
-  thread = appendEvent(thread, mkEvent("phase_completed", { phase: "brainstorm", role: "agent_a", agent: "claude", storyId: "US-001", iteration: 2, exitCode: 0, stdout: "new" }));
+  thread = appendEvent(
+    thread,
+    mkEvent("iteration_started", { iteration: 2, storyId: "US-001", storyTitle: "Story US-001" }),
+  );
+  thread = appendEvent(
+    thread,
+    mkEvent("phase_completed", {
+      phase: "brainstorm",
+      role: "agent_a",
+      agent: "claude",
+      storyId: "US-001",
+      iteration: 2,
+      exitCode: 0,
+      stdout: "new",
+    }),
+  );
   const phases = currentIterationPhases(thread);
   assert(phases.length === 1, `expected 1 phase from current iteration, got ${phases.length}`);
   assert(phases[0].data.stdout === "new", "should be from iteration 2");
@@ -331,9 +463,32 @@ Deno.test("lastCompletedPhase returns null when no phases", () => {
 
 Deno.test("lastCompletedPhase returns correct phase", () => {
   let thread = createThread(mkPrd([mkStory("US-001", 1, false)]), testConfig);
-  thread = appendEvent(thread, mkEvent("iteration_started", { iteration: 1, storyId: "US-001", storyTitle: "Story US-001" }));
-  thread = appendEvent(thread, mkEvent("phase_completed", { phase: "brainstorm", role: "agent_a", agent: "claude", storyId: "US-001", iteration: 1, exitCode: 0 }));
-  thread = appendEvent(thread, mkEvent("phase_completed", { phase: "clarify", role: "agent_b", agent: "codex", storyId: "US-001", iteration: 1, exitCode: 0 }));
+  thread = appendEvent(
+    thread,
+    mkEvent("iteration_started", { iteration: 1, storyId: "US-001", storyTitle: "Story US-001" }),
+  );
+  thread = appendEvent(
+    thread,
+    mkEvent("phase_completed", {
+      phase: "brainstorm",
+      role: "agent_a",
+      agent: "claude",
+      storyId: "US-001",
+      iteration: 1,
+      exitCode: 0,
+    }),
+  );
+  thread = appendEvent(
+    thread,
+    mkEvent("phase_completed", {
+      phase: "clarify",
+      role: "agent_b",
+      agent: "codex",
+      storyId: "US-001",
+      iteration: 1,
+      exitCode: 0,
+    }),
+  );
   assert(lastCompletedPhase(thread) === "clarify", "expected clarify");
 });
 
@@ -372,20 +527,68 @@ Deno.test("phaseCompletionCount returns 0 when no phases", () => {
 
 Deno.test("phaseCompletionCount counts specific phase completions", () => {
   let thread = createThread(mkPrd([mkStory("US-001", 1, false)]), testConfig);
-  thread = appendEvent(thread, mkEvent("iteration_started", { iteration: 1, storyId: "US-001", storyTitle: "Story US-001" }));
-  thread = appendEvent(thread, mkEvent("phase_completed", { phase: "aar", role: "agent_a", agent: "claude", storyId: "US-001", iteration: 1, exitCode: 0 }));
-  thread = appendEvent(thread, mkEvent("phase_completed", { phase: "incorporate_aar", role: "agent_b", agent: "codex", storyId: "US-001", iteration: 1, exitCode: 0 }));
-  thread = appendEvent(thread, mkEvent("phase_completed", { phase: "aar", role: "agent_a", agent: "claude", storyId: "US-001", iteration: 1, exitCode: 0 }));
+  thread = appendEvent(
+    thread,
+    mkEvent("iteration_started", { iteration: 1, storyId: "US-001", storyTitle: "Story US-001" }),
+  );
+  thread = appendEvent(
+    thread,
+    mkEvent("phase_completed", {
+      phase: "aar",
+      role: "agent_a",
+      agent: "claude",
+      storyId: "US-001",
+      iteration: 1,
+      exitCode: 0,
+    }),
+  );
+  thread = appendEvent(
+    thread,
+    mkEvent("phase_completed", {
+      phase: "incorporate_aar",
+      role: "agent_b",
+      agent: "codex",
+      storyId: "US-001",
+      iteration: 1,
+      exitCode: 0,
+    }),
+  );
+  thread = appendEvent(
+    thread,
+    mkEvent("phase_completed", {
+      phase: "aar",
+      role: "agent_a",
+      agent: "claude",
+      storyId: "US-001",
+      iteration: 1,
+      exitCode: 0,
+    }),
+  );
   assert(phaseCompletionCount(thread, "aar") === 2, "expected 2 aar completions");
-  assert(phaseCompletionCount(thread, "incorporate_aar") === 1, "expected 1 incorporate_aar completion");
+  assert(
+    phaseCompletionCount(thread, "incorporate_aar") === 1,
+    "expected 1 incorporate_aar completion",
+  );
 });
 
 Deno.test("deriveIterations captures phase_completed exit codes", () => {
   let thread = createThread(mkPrd([mkStory("US-001", 1, false)]), testConfig);
-  thread = appendEvent(thread, mkEvent("iteration_started", { iteration: 1, storyId: "US-001", storyTitle: "Story US-001" }));
-  thread = appendEvent(thread, mkEvent("phase_completed", { phase: "brainstorm", exitCode: 0, stdout: "ideas" }));
-  thread = appendEvent(thread, mkEvent("phase_completed", { phase: "incorporate_aar", exitCode: 0, stdout: "final" }));
-  thread = appendEvent(thread, mkEvent("iteration_completed", { iteration: 1, storyId: "US-001", allGatesPassed: true }));
+  thread = appendEvent(
+    thread,
+    mkEvent("iteration_started", { iteration: 1, storyId: "US-001", storyTitle: "Story US-001" }),
+  );
+  thread = appendEvent(
+    thread,
+    mkEvent("phase_completed", { phase: "brainstorm", exitCode: 0, stdout: "ideas" }),
+  );
+  thread = appendEvent(
+    thread,
+    mkEvent("phase_completed", { phase: "incorporate_aar", exitCode: 0, stdout: "final" }),
+  );
+  thread = appendEvent(
+    thread,
+    mkEvent("iteration_completed", { iteration: 1, storyId: "US-001", allGatesPassed: true }),
+  );
   const state = threadToState(thread);
   assert(state.iterations.length === 1, "expected 1 iteration");
   assert(state.iterations[0].agentExitCode === 0, "expected exit code 0 from last phase");

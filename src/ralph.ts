@@ -6,7 +6,6 @@
 
 import type {
   GateResult,
-  IterationResult,
   MultiAgentConfig,
   MultiAgentPhase,
   Prd,
@@ -14,26 +13,25 @@ import type {
   RalphConfig,
   RalphState,
   Story,
-  TerminationReason,
 } from "./ralph_types.ts";
-import { defaultRalphConfig, PHASE_ORDER, PHASE_TO_ROLE } from "./ralph_types.ts";
+import { defaultRalphConfig } from "./ralph_types.ts";
 import { exec } from "./exec.ts";
 import type { AgentKind } from "./ralph_types.ts";
 import { ensureDir } from "./fs.ts";
 import { pathJoin } from "./os.ts";
-import type { RalphEvent, RalphThread } from "./ralph_thread.ts";
+import type { RalphThread } from "./ralph_thread.ts";
 import {
   appendEvent,
+  consecutiveFailures,
   createThread,
   loadThread,
   mkEvent,
   persistThread,
   serializeForPrompt,
   threadToPrd,
-  threadToProgress,
   threadToState,
 } from "./ralph_thread.ts";
-import { determineNextStep, type PhasePromptFn, type RalphIntent } from "./ralph_reducer.ts";
+import { determineNextStep, type PhasePromptFn } from "./ralph_reducer.ts";
 
 // ---------------------------------------------------------------------------
 // Pure helpers
@@ -115,6 +113,12 @@ export const parseRalphConfig = (raw: unknown): RalphConfig => {
     typeof raw.maxConsecutiveFailures === "number" && raw.maxConsecutiveFailures > 0
       ? raw.maxConsecutiveFailures
       : undefined;
+  const agentTimeoutMs = typeof raw.agentTimeoutMs === "number" && raw.agentTimeoutMs > 0
+    ? raw.agentTimeoutMs
+    : undefined;
+  const gateTimeoutMs = typeof raw.gateTimeoutMs === "number" && raw.gateTimeoutMs > 0
+    ? raw.gateTimeoutMs
+    : undefined;
 
   const qualityGates: QualityGate[] = [];
   if (Array.isArray(raw.qualityGates)) {
@@ -153,6 +157,8 @@ export const parseRalphConfig = (raw: unknown): RalphConfig => {
     promptTemplate,
     requireApprovalBeforeCommit,
     maxConsecutiveFailures,
+    agentTimeoutMs,
+    gateTimeoutMs,
     multiAgent,
   };
 };
@@ -421,14 +427,6 @@ export const loadPrdFromFile = async (path: string): Promise<Prd> => {
   return validatePrd(raw);
 };
 
-const readProgressFile = async (ralphDir: string): Promise<string> => {
-  try {
-    return await Deno.readTextFile(pathJoin(ralphDir, "progress.txt"));
-  } catch {
-    return "";
-  }
-};
-
 const appendProgressFile = async (
   ralphDir: string,
   iteration: number,
@@ -469,22 +467,44 @@ const updatePrdFile = async (prdPath: string, storyId: string): Promise<Prd> => 
   return validatePrd(raw);
 };
 
-const allStoriesPassed = (prd: Prd): boolean => prd.userStories.every((s) => s.passes);
-
-const truncateProgress = (progress: string, maxEntries: number): string => {
-  const entries = progress.split(/^---$/m).filter((e) => e.trim().length > 0);
-  if (entries.length <= maxEntries) return progress;
-  const kept = entries.slice(-maxEntries);
-  return `[${entries.length - maxEntries} earlier iteration(s) omitted]\n---\n${
-    kept.join("---\n")
-  }---\n`;
-};
-
 // ---------------------------------------------------------------------------
 // Extracted side-effect functions
 // ---------------------------------------------------------------------------
 
-type AgentExecResult = { code: number; stdout?: string; stderr?: string };
+type AgentExecResult = { code: number; stdout?: string; stderr?: string; timedOut?: boolean };
+
+let activeSubprocess: Deno.ChildProcess | null = null;
+
+const setActiveSubprocess = (child: Deno.ChildProcess | null) => {
+  activeSubprocess = child;
+};
+
+const clearActiveSubprocess = (child: Deno.ChildProcess) => {
+  if (activeSubprocess === child) activeSubprocess = null;
+};
+
+const terminateChild = (child: Deno.ChildProcess): void => {
+  try {
+    child.kill("SIGTERM");
+  } catch {
+    // already exited
+  }
+};
+
+/** Force-stop the currently running subprocess (agent or quality gate). */
+export const forceStopActiveProcess = (): boolean => {
+  const child = activeSubprocess;
+  if (!child) return false;
+  terminateChild(child);
+  setTimeout(() => {
+    try {
+      child.kill("SIGKILL");
+    } catch {
+      // already exited
+    }
+  }, 1000);
+  return true;
+};
 
 /** Resolve the --cmd override for a multi-agent phase. */
 const resolvePhaseCmd = (
@@ -503,6 +523,7 @@ export const executeAgentViaMacbox = async (
     macboxArgs: ReadonlyArray<string>;
     env?: Readonly<Record<string, string>>;
     cmdOverride?: string;
+    timeoutMs?: number;
   },
 ): Promise<AgentExecResult> => {
   const cliArgs: string[] = ["--prompt", args.prompt];
@@ -540,18 +561,35 @@ export const executeAgentViaMacbox = async (
     stdout: "piped",
     stderr: "inherit",
   }).spawn();
+  setActiveSubprocess(child);
+
+  let timedOut = false;
+  let timeoutId: number | undefined;
+  if (args.timeoutMs && args.timeoutMs > 0) {
+    timeoutId = setTimeout(() => {
+      timedOut = true;
+      terminateChild(child);
+    }, args.timeoutMs);
+  }
 
   // Stream stdout to terminal while accumulating for return value
   const chunks: Uint8Array[] = [];
-  const reader = child.stdout.getReader();
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    await Deno.stdout.write(value);
-  }
+  let statusCode = 1;
+  try {
+    const reader = child.stdout.getReader();
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      await Deno.stdout.write(value);
+    }
 
-  const status = await child.status;
+    const status = await child.status;
+    statusCode = status.code;
+  } finally {
+    if (timeoutId !== undefined) clearTimeout(timeoutId);
+    clearActiveSubprocess(child);
+  }
   const totalLen = chunks.reduce((acc, c) => acc + c.length, 0);
   const merged = new Uint8Array(totalLen);
   let offset = 0;
@@ -561,21 +599,61 @@ export const executeAgentViaMacbox = async (
   }
   const stdout = new TextDecoder().decode(merged);
 
-  return { code: status.code, stdout };
+  if (timedOut) {
+    const timeoutLabel = args.timeoutMs ? ` after ${args.timeoutMs}ms` : "";
+    return {
+      code: statusCode === 0 ? 124 : statusCode,
+      stdout,
+      stderr: `agent timed out${timeoutLabel}`,
+      timedOut: true,
+    };
+  }
+  return { code: statusCode, stdout };
 };
 
 /** Execute a quality gate command in the worktree. */
 export const executeQualityGate = async (
   gate: QualityGate,
   worktreePath: string,
+  timeoutMs?: number,
 ): Promise<GateResult> => {
-  const gResult = await exec(["bash", "-lc", gate.cmd], { cwd: worktreePath });
+  const child = new Deno.Command("bash", {
+    args: ["-lc", gate.cmd],
+    cwd: worktreePath,
+    stdout: "piped",
+    stderr: "piped",
+  }).spawn();
+  setActiveSubprocess(child);
+
+  let timedOut = false;
+  let timeoutId: number | undefined;
+  if (timeoutMs && timeoutMs > 0) {
+    timeoutId = setTimeout(() => {
+      timedOut = true;
+      terminateChild(child);
+    }, timeoutMs);
+  }
+
+  let out: Deno.CommandOutput;
+  try {
+    out = await child.output();
+  } finally {
+    if (timeoutId !== undefined) clearTimeout(timeoutId);
+    clearActiveSubprocess(child);
+  }
+  const td = new TextDecoder();
+  const exitCode = timedOut && out.code === 0 ? 124 : out.code;
+  const stderr = td.decode(out.stderr).trimEnd();
+  const timeoutStderr = timedOut
+    ? `${stderr ? `${stderr}\n` : ""}gate timed out${timeoutMs ? ` after ${timeoutMs}ms` : ""}`
+    : stderr;
   return {
     name: gate.name,
-    exitCode: gResult.code,
-    stdout: gResult.stdout,
-    stderr: gResult.stderr,
-    passed: gResult.code === 0,
+    exitCode,
+    stdout: td.decode(out.stdout).trimEnd(),
+    stderr: timeoutStderr,
+    timedOut,
+    passed: exitCode === 0 && !timedOut,
   };
 };
 
@@ -638,7 +716,7 @@ const runLoop = async (
   }
 
   // Build the prompt function for the reducer
-  const buildPromptFn = (prd: Prd, story: Story, iteration: number): string => {
+  const buildPromptFn = (_prd: Prd, story: Story, iteration: number): string => {
     if (config.promptTemplate) return config.promptTemplate;
     return buildPromptFromThread(thread, story, iteration, config);
   };
@@ -650,6 +728,60 @@ const runLoop = async (
   let currentStory: Story | null = null;
   let iterationGateResults: GateResult[] = [];
   let iterationCommitted = false;
+
+  const completeFailedIteration = async (
+    storyId: string,
+    reason: string,
+  ): Promise<boolean> => {
+    const iterEvent = thread.events.findLast((e) => e.type === "iteration_started");
+    const iteration = (iterEvent?.data.iteration as number) ?? 1;
+
+    thread = appendEvent(
+      thread,
+      mkEvent("iteration_completed", {
+        iteration,
+        storyId,
+        allGatesPassed: false,
+        reason,
+      }),
+    );
+
+    const prd = threadToPrd(thread);
+    const storyForProgress = currentStory ?? prd.userStories.find((s) => s.id === storyId) ?? null;
+    if (storyForProgress) {
+      await appendProgressFile(
+        ralphDir,
+        iteration,
+        storyForProgress,
+        iterationGateResults,
+        false,
+      );
+    }
+
+    const failures = consecutiveFailures(thread, storyId);
+    if (config.maxConsecutiveFailures && failures >= config.maxConsecutiveFailures) {
+      const reasonMsg = `${failures} consecutive failures on story ${storyId}`;
+      thread = appendEvent(
+        thread,
+        mkEvent("human_input_requested", {
+          reason: reasonMsg,
+          context: `Latest failure: ${reason}`,
+        }),
+      );
+      thread = appendEvent(thread, mkEvent("thread_completed", { reason: "human_input" }));
+      await persistThread(ralphDir, thread);
+      await persistState(ralphDir, threadToState(thread));
+      return true;
+    }
+
+    await persistState(ralphDir, threadToState(thread));
+    await persistThread(ralphDir, thread);
+
+    if (config.delayBetweenIterationsMs > 0) {
+      await new Promise((r) => setTimeout(r, config.delayBetweenIterationsMs));
+    }
+    return false;
+  };
 
   while (true) {
     // Check for pause between iterations
@@ -725,6 +857,7 @@ const runLoop = async (
               macboxArgs,
               env,
               cmdOverride,
+              timeoutMs: config.agentTimeoutMs,
             });
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
@@ -759,24 +892,11 @@ const runLoop = async (
           // If execution phases fail, complete iteration as failed
           if (agentResult.code !== 0 && (phase === "execute" || phase === "incorporate_aar")) {
             console.error(`ralph: phase ${phase} failed (exit ${agentResult.code})`);
-            thread = appendEvent(
-              thread,
-              mkEvent("iteration_completed", {
-                iteration,
-                storyId: story.id,
-                allGatesPassed: false,
-              }),
+            const shouldStop = await completeFailedIteration(
+              story.id,
+              `phase_${phase}_failed`,
             );
-
-            if (currentStory) {
-              await appendProgressFile(ralphDir, iteration, currentStory, [], false);
-            }
-            await persistState(ralphDir, threadToState(thread));
-            await persistThread(ralphDir, thread);
-
-            if (config.delayBetweenIterationsMs > 0) {
-              await new Promise((r) => setTimeout(r, config.delayBetweenIterationsMs));
-            }
+            if (shouldStop) break;
             continue;
           }
 
@@ -825,6 +945,7 @@ const runLoop = async (
             prompt,
             macboxArgs,
             env,
+            timeoutMs: config.agentTimeoutMs,
           });
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
@@ -858,24 +979,11 @@ const runLoop = async (
         // If agent failed (no gates to run), complete iteration
         if (agentResult.code !== 0 && !completionSignal) {
           console.error(`ralph: agent exited with code ${agentResult.code}`);
-          thread = appendEvent(
-            thread,
-            mkEvent("iteration_completed", {
-              iteration,
-              storyId: story.id,
-              allGatesPassed: false,
-            }),
+          const shouldStop = await completeFailedIteration(
+            story.id,
+            `agent_exit_${agentResult.code}`,
           );
-
-          // Write backward-compat files
-          await appendProgressFile(ralphDir, iteration, story, [], false);
-          await persistState(ralphDir, threadToState(thread));
-          await persistThread(ralphDir, thread);
-
-          // Delay before next iteration
-          if (config.delayBetweenIterationsMs > 0) {
-            await new Promise((r) => setTimeout(r, config.delayBetweenIterationsMs));
-          }
+          if (shouldStop) break;
           continue;
         }
 
@@ -919,7 +1027,7 @@ const runLoop = async (
           }),
         );
 
-        const result = await executeQualityGate(gate, worktreePath);
+        const result = await executeQualityGate(gate, worktreePath, config.gateTimeoutMs);
         iterationGateResults.push(result);
 
         thread = appendEvent(
@@ -934,34 +1042,11 @@ const runLoop = async (
         if (!result.passed) {
           console.error(`ralph: gate '${gate.name}' failed (exit ${result.exitCode})`);
           if (!gate.continueOnFail) {
-            // Gate failed, non-continuable: complete the iteration as failed
-            const iterEvent = thread.events.findLast((e) => e.type === "iteration_started");
-            const iteration = (iterEvent?.data.iteration as number) ?? 1;
-            thread = appendEvent(
-              thread,
-              mkEvent("iteration_completed", {
-                iteration,
-                storyId,
-                allGatesPassed: false,
-              }),
+            const shouldStop = await completeFailedIteration(
+              storyId,
+              `gate_failed:${gate.name}`,
             );
-
-            if (currentStory) {
-              await appendProgressFile(
-                ralphDir,
-                iteration,
-                currentStory,
-                iterationGateResults,
-                false,
-              );
-            }
-            await persistState(ralphDir, threadToState(thread));
-            await persistThread(ralphDir, thread);
-
-            // Delay before next iteration
-            if (config.delayBetweenIterationsMs > 0) {
-              await new Promise((r) => setTimeout(r, config.delayBetweenIterationsMs));
-            }
+            if (shouldStop) break;
             continue;
           }
         }
@@ -974,37 +1059,8 @@ const runLoop = async (
       // -------------------------------------------------------------------
       case "fail_iteration": {
         const { storyId, reason } = intent;
-        const iterEvent = thread.events.findLast((e) => e.type === "iteration_started");
-        const iteration = (iterEvent?.data.iteration as number) ?? 1;
-
-        thread = appendEvent(
-          thread,
-          mkEvent("iteration_completed", {
-            iteration,
-            storyId,
-            allGatesPassed: false,
-            reason,
-          }),
-        );
-
-        const prd = threadToPrd(thread);
-        const storyForProgress = currentStory ?? prd.userStories.find((s) => s.id === storyId) ??
-          null;
-        if (storyForProgress) {
-          await appendProgressFile(
-            ralphDir,
-            iteration,
-            storyForProgress,
-            iterationGateResults,
-            false,
-          );
-        }
-        await persistState(ralphDir, threadToState(thread));
-        await persistThread(ralphDir, thread);
-
-        if (config.delayBetweenIterationsMs > 0) {
-          await new Promise((r) => setTimeout(r, config.delayBetweenIterationsMs));
-        }
+        const shouldStop = await completeFailedIteration(storyId, reason);
+        if (shouldStop) break;
         continue;
       }
 
@@ -1068,32 +1124,8 @@ const runLoop = async (
             console.error(`ralph: failed to rollback prd.json after commit failure: ${msg}`);
           }
 
-          const iterEvent = thread.events.findLast((e) => e.type === "iteration_started");
-          const iteration = (iterEvent?.data.iteration as number) ?? 1;
-          thread = appendEvent(
-            thread,
-            mkEvent("iteration_completed", {
-              iteration,
-              storyId,
-              allGatesPassed: false,
-            }),
-          );
-
-          if (currentStory) {
-            await appendProgressFile(
-              ralphDir,
-              iteration,
-              currentStory,
-              iterationGateResults,
-              false,
-            );
-          }
-          await persistState(ralphDir, threadToState(thread));
-          await persistThread(ralphDir, thread);
-
-          if (config.delayBetweenIterationsMs > 0) {
-            await new Promise((r) => setTimeout(r, config.delayBetweenIterationsMs));
-          }
+          const shouldStop = await completeFailedIteration(storyId, "commit_failed");
+          if (shouldStop) break;
           continue;
         }
 
@@ -1208,7 +1240,7 @@ const runLoop = async (
 };
 
 /** Start a new Ralph loop from scratch. */
-export const runRalphLoop = async (args: RalphRunArgs): Promise<RalphState> => {
+export const runRalphLoop = (args: RalphRunArgs): Promise<RalphState> => {
   const thread = createThread(args.prd, args.config, {
     worktreePath: args.worktreePath,
   });

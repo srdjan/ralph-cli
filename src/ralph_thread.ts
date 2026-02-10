@@ -8,7 +8,6 @@ import type {
   Prd,
   RalphConfig,
   RalphState,
-  Story,
   TerminationReason,
 } from "./ralph_types.ts";
 import { PHASE_ORDER } from "./ralph_types.ts";
@@ -117,9 +116,7 @@ export const threadToPrd = (thread: RalphThread): Prd => {
   if (passedIds.size === 0) return prd;
   return {
     ...prd,
-    userStories: prd.userStories.map((s) =>
-      passedIds.has(s.id) ? { ...s, passes: true } : s
-    ),
+    userStories: prd.userStories.map((s) => passedIds.has(s.id) ? { ...s, passes: true } : s),
   };
 };
 
@@ -281,7 +278,11 @@ export const serializeForPrompt = (
 
   const historyEntries = recentIterations.map((iter) => {
     const gateSummary = iter.gateResults.length > 0
-      ? iter.gateResults.map((g) => `  <gate name="${g.name}" passed="${g.passed}">${g.passed ? "" : (g.stderr ?? "").slice(0, 500)}</gate>`).join("\n")
+      ? iter.gateResults.map((g) =>
+        `  <gate name="${g.name}" passed="${g.passed}">${
+          g.passed ? "" : (g.stderr ?? "").slice(0, 500)
+        }</gate>`
+      ).join("\n")
       : "";
     return `  <iteration n="${iter.iteration}" story="${iter.storyId}" agent-exit="${iter.agentExitCode}" gates-passed="${iter.allGatesPassed}" committed="${iter.committed}">
 ${gateSummary}
@@ -292,7 +293,9 @@ ${gateSummary}
   const omittedNote = omitted > 0 ? `  <!-- ${omitted} earlier iteration(s) omitted -->\n` : "";
 
   const historyXml = historyEntries.length > 0
-    ? `<execution-history count="${iterations.length}">\n${omittedNote}${historyEntries.join("\n")}\n</execution-history>`
+    ? `<execution-history count="${iterations.length}">\n${omittedNote}${
+      historyEntries.join("\n")
+    }\n</execution-history>`
     : `<execution-history count="0" />`;
 
   // Error compaction: recent errors only
@@ -303,7 +306,9 @@ ${gateSummary}
   const errorsXml = recentErrors.length > 0
     ? `<errors count="${recentErrors.length}">\n${
       recentErrors.map((e) =>
-        `  <error source="${e.data.source ?? "unknown"}">${String(e.data.message ?? "").slice(0, 500)}</error>`
+        `  <error source="${e.data.source ?? "unknown"}">${
+          String(e.data.message ?? "").slice(0, 500)
+        }</error>`
       ).join("\n")
     }\n</errors>`
     : "";
@@ -316,12 +321,13 @@ ${gateSummary}
 // ---------------------------------------------------------------------------
 
 /** Get the last event of a given type. */
-export const lastEventOfType = (thread: RalphThread, type: RalphEventType): RalphEvent | undefined =>
-  thread.events.findLast((e) => e.type === type);
+export const lastEventOfType = (
+  thread: RalphThread,
+  type: RalphEventType,
+): RalphEvent | undefined => thread.events.findLast((e) => e.type === type);
 
 /** Get the last event overall. */
-export const lastEvent = (thread: RalphThread): RalphEvent | undefined =>
-  thread.events.at(-1);
+export const lastEvent = (thread: RalphThread): RalphEvent | undefined => thread.events.at(-1);
 
 /** Count completed iterations. */
 export const completedIterationCount = (thread: RalphThread): number =>
@@ -334,7 +340,7 @@ export const currentIteration = (thread: RalphThread): number => {
   const n = last.data.iteration as number;
   // If iteration completed, next is n+1; otherwise current is n
   const completed = thread.events.findLast(
-    (e) => e.type === "iteration_completed" && e.data.iteration === n
+    (e) => e.type === "iteration_completed" && e.data.iteration === n,
   );
   return completed ? n + 1 : n;
 };
@@ -410,7 +416,10 @@ export const loadThread = async (ralphDir: string): Promise<RalphThread | null> 
     const file = pathJoin(ralphDir, "thread.json");
     const text = await Deno.readTextFile(file);
     const raw = JSON.parse(text);
-    if (raw && typeof raw === "object" && raw.schema === "macbox.ralph.thread.v1" && Array.isArray(raw.events)) {
+    if (
+      raw && typeof raw === "object" && raw.schema === "macbox.ralph.thread.v1" &&
+      Array.isArray(raw.events)
+    ) {
       return raw as RalphThread;
     }
     return null;

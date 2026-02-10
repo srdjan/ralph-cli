@@ -2,6 +2,7 @@ import { assert } from "./testutil.ts";
 import {
   buildPrompt,
   detectCompletionSignal,
+  executeQualityGate,
   parseRalphConfig,
   promptToPrd,
   resumeRalphLoop,
@@ -254,6 +255,12 @@ Deno.test("parseRalphConfig overrides commitOnPass", () => {
   assert(cfg.commitOnPass === false, "expected false");
 });
 
+Deno.test("parseRalphConfig parses timeout fields", () => {
+  const cfg = parseRalphConfig({ agentTimeoutMs: 5000, gateTimeoutMs: 3000 });
+  assert(cfg.agentTimeoutMs === 5000, "expected agent timeout");
+  assert(cfg.gateTimeoutMs === 3000, "expected gate timeout");
+});
+
 // ---------------------------------------------------------------------------
 // buildPrompt
 // ---------------------------------------------------------------------------
@@ -345,4 +352,56 @@ Deno.test("resumeRalphLoop continues from paused thread instead of returning pau
   } finally {
     await Deno.remove(tempDir, { recursive: true });
   }
+});
+
+Deno.test("resumeRalphLoop enforces maxConsecutiveFailures on fail_iteration path", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "ralph-max-failures-" });
+  try {
+    const worktreePath = `${tempDir}/worktree`;
+    const ralphDir = `${worktreePath}/.macbox/ralph`;
+    await Deno.mkdir(ralphDir, { recursive: true });
+
+    const cfg = parseRalphConfig({ maxConsecutiveFailures: 2 });
+    const prd: Prd = mkPrd([mkStory("US-001", 1, false)]);
+    let thread = createThread(prd, cfg);
+    thread = appendEvent(
+      thread,
+      mkEvent("iteration_started", { iteration: 1, storyId: "US-001", storyTitle: "Story US-001" }),
+    );
+    thread = appendEvent(
+      thread,
+      mkEvent("iteration_completed", { iteration: 1, storyId: "US-001", allGatesPassed: false }),
+    );
+    thread = appendEvent(
+      thread,
+      mkEvent("iteration_started", { iteration: 2, storyId: "US-001", storyTitle: "Story US-001" }),
+    );
+    thread = appendEvent(
+      thread,
+      mkEvent("commit_completed", { storyId: "US-001", success: false }),
+    );
+    await Deno.writeTextFile(`${ralphDir}/thread.json`, JSON.stringify(thread, null, 2));
+
+    const state = await resumeRalphLoop({
+      prd,
+      config: cfg,
+      worktreePath,
+      repoRoot: worktreePath,
+      macboxArgs: [],
+    });
+
+    assert(state.terminationReason === "human_input", "expected termination at human_input");
+  } finally {
+    await Deno.remove(tempDir, { recursive: true });
+  }
+});
+
+Deno.test("executeQualityGate returns timedOut for hanging gate", async () => {
+  const result = await executeQualityGate(
+    { name: "hang", cmd: "sleep 2" },
+    Deno.cwd(),
+    50,
+  );
+  assert(result.passed === false, "timed out gate should fail");
+  assert(result.timedOut === true, "expected timedOut=true");
 });

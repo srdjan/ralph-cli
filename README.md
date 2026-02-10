@@ -1,8 +1,11 @@
 # ralph-cli
 
-Autonomous agent loop engine for PRD-driven development. Extracted from [macbox](https://github.com/srdjan/macbox).
+Autonomous agent loop engine for PRD-driven development. Extracted from
+[macbox](https://github.com/srdjan/macbox).
 
-Ralph iterates over user stories in a PRD, dispatching each to an AI agent running inside a macbox sandbox. Quality gates run after each iteration. Stories that pass all gates are committed and marked done. The loop continues until all stories pass or the iteration limit is reached.
+Ralph iterates over user stories in a PRD, dispatching each to an AI agent running inside a macbox
+sandbox. Quality gates run after each iteration. Stories that pass all gates are committed and
+marked done. The loop continues until all stories pass or the iteration limit is reached.
 
 ## Requirements
 
@@ -36,6 +39,7 @@ ralph "Add a search endpoint to the API"
 
 # Resume a paused run
 ralph --resume --worktree ralph-1
+# If prompted for human input, finish your response with '.' on a new line
 
 # With macbox sandbox options
 ralph prd.json --preset fullstack-typescript --block-network
@@ -49,6 +53,8 @@ ralph <prompt|prd.json> [options]
   --gate "name:cmd"         Quality gate (repeatable, comma-separated)
   --max-iterations <n>      Max loop iterations (default: 10)
   --max-failures <n>        Max consecutive failures before requesting human input
+  --agent-timeout-ms <n>    Agent subprocess timeout in milliseconds
+  --gate-timeout-ms <n>     Quality gate timeout in milliseconds
   --no-commit               Skip auto-commit on story pass
   --require-approval        Require human approval before committing
   --resume                  Resume a previous run (requires --worktree)

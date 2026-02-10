@@ -73,6 +73,8 @@ export type RalphConfig = {
   readonly maxIterations: number;
   readonly qualityGates: ReadonlyArray<QualityGate>;
   readonly delayBetweenIterationsMs: number;
+  readonly agentTimeoutMs?: number;
+  readonly gateTimeoutMs?: number;
   readonly commitOnPass: boolean;
   readonly promptTemplate?: string;
   readonly requireApprovalBeforeCommit?: boolean;
@@ -85,6 +87,7 @@ export type GateResult = {
   readonly exitCode: number;
   readonly stdout?: string;
   readonly stderr?: string;
+  readonly timedOut?: boolean;
   readonly passed: boolean;
 };
 
