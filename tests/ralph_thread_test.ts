@@ -1,6 +1,7 @@
 import { assert } from "./testutil.ts";
 import {
   appendEvent,
+  classifyResumableThread,
   completedIterationCount,
   consecutiveFailures,
   createThread,
@@ -593,4 +594,35 @@ Deno.test("deriveIterations captures phase_completed exit codes", () => {
   assert(state.iterations.length === 1, "expected 1 iteration");
   assert(state.iterations[0].agentExitCode === 0, "expected exit code 0 from last phase");
   assert(state.iterations[0].agentStdout === "final", "expected stdout from last phase");
+});
+
+Deno.test("classifyResumableThread returns paused info", () => {
+  const prd = mkPrd([mkStory("US-001", 1, false)]);
+  let thread = createThread(prd, testConfig);
+  thread = appendEvent(thread, mkEvent("thread_completed", { reason: "paused" }));
+  const resumable = classifyResumableThread(thread);
+  assert(resumable !== null, "expected resumable info");
+  assert(resumable?.reason === "paused", "expected paused reason");
+});
+
+Deno.test("classifyResumableThread includes human input details", () => {
+  const prd = mkPrd([mkStory("US-001", 1, false)]);
+  let thread = createThread(prd, testConfig);
+  thread = appendEvent(
+    thread,
+    mkEvent("human_input_requested", { reason: "Need decision", context: "Pick approach A or B" }),
+  );
+  thread = appendEvent(thread, mkEvent("thread_completed", { reason: "human_input" }));
+  const resumable = classifyResumableThread(thread);
+  assert(resumable !== null, "expected resumable info");
+  assert(resumable?.reason === "human_input", "expected human_input reason");
+  assert(resumable?.humanInputReason === "Need decision", "expected request reason");
+  assert(resumable?.humanInputContext === "Pick approach A or B", "expected request context");
+});
+
+Deno.test("classifyResumableThread returns null for non-resumable completion", () => {
+  const prd = mkPrd([mkStory("US-001", 1, true)]);
+  let thread = createThread(prd, testConfig);
+  thread = appendEvent(thread, mkEvent("thread_completed", { reason: "all_passed" }));
+  assert(classifyResumableThread(thread) === null, "expected non-resumable thread");
 });

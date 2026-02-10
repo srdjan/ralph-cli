@@ -41,6 +41,12 @@ ralph "Add a search endpoint to the API"
 ralph --resume --worktree ralph-1
 # If prompted for human input, finish your response with '.' on a new line
 
+# List resumable runs for the current repo
+ralph --list-resumable
+
+# Preview run setup without creating worktrees or running agents
+ralph prd.json --dry-run
+
 # With macbox sandbox options
 ralph prd.json --preset fullstack-typescript --block-network
 ```
@@ -58,6 +64,8 @@ ralph <prompt|prd.json> [options]
   --no-commit               Skip auto-commit on story pass
   --require-approval        Require human approval before committing
   --resume                  Resume a previous run (requires --worktree)
+  --list-resumable          List paused/human-input runs for the current repo
+  --dry-run                 Preview run setup without side effects
   --worktree <name>         Named worktree
   --branch <ref>            Git ref for new worktrees (default: HEAD)
   --preset <name>           macbox preset to apply
@@ -124,7 +132,7 @@ Configure via PRD config:
 ## Development
 
 ```bash
-deno task test     # run tests (108 tests)
+deno task test     # run tests
 deno task fmt      # format
 deno task lint     # lint
 deno task dev      # run from source

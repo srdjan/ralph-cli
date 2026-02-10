@@ -3,6 +3,7 @@ import {
   buildPrompt,
   detectCompletionSignal,
   executeQualityGate,
+  formatGateFailureSummary,
   parseRalphConfig,
   promptToPrd,
   resumeRalphLoop,
@@ -199,6 +200,37 @@ Deno.test("validatePrd defaults passes to false", () => {
     userStories: [{ title: "Story" }],
   });
   assert(prd.userStories[0].passes === false, "expected passes false");
+});
+
+Deno.test("validatePrd rejects duplicate story ids", () => {
+  let threw = false;
+  try {
+    validatePrd({
+      project: "x",
+      userStories: [
+        { id: "US-001", title: "First" },
+        { id: "US-001", title: "Second" },
+      ],
+    });
+  } catch (e) {
+    threw = true;
+    assert((e as Error).message.includes("duplicate id"), "expected duplicate id error");
+  }
+  assert(threw, "expected error");
+});
+
+Deno.test("validatePrd rejects invalid priority values", () => {
+  let threw = false;
+  try {
+    validatePrd({
+      project: "x",
+      userStories: [{ id: "US-001", title: "First", priority: 0 }],
+    });
+  } catch (e) {
+    threw = true;
+    assert((e as Error).message.includes("invalid priority"), "expected invalid priority error");
+  }
+  assert(threw, "expected error");
 });
 
 // ---------------------------------------------------------------------------
@@ -404,4 +436,20 @@ Deno.test("executeQualityGate returns timedOut for hanging gate", async () => {
   );
   assert(result.passed === false, "timed out gate should fail");
   assert(result.timedOut === true, "expected timedOut=true");
+});
+
+Deno.test("formatGateFailureSummary includes command and timeout marker", () => {
+  const msg = formatGateFailureSummary(
+    { name: "typecheck", cmd: "deno check src/main.ts" },
+    {
+      name: "typecheck",
+      exitCode: 124,
+      stderr: "gate timed out after 5000ms",
+      timedOut: true,
+      passed: false,
+    },
+  );
+  assert(msg.includes("typecheck"), "expected gate name");
+  assert(msg.includes("timed out"), "expected timeout marker");
+  assert(msg.includes("cmd: deno check src/main.ts"), "expected command line");
 });

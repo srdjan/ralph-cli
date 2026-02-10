@@ -3,7 +3,7 @@
 
 import { parseArgs } from "./mini_args.ts";
 import { detectRepo, ensureWorktree } from "./git.ts";
-import { defaultBaseDir, worktreeDir } from "./paths.ts";
+import { defaultBaseDir, repoIdForRoot, worktreeDir } from "./paths.ts";
 import { ensureDir, ensureGitignoreInmacbox } from "./fs.ts";
 import { nextWorktreeName } from "./worktree_naming.ts";
 import { pathJoin } from "./os.ts";
@@ -18,7 +18,7 @@ import {
 } from "./ralph.ts";
 import type { Prd, QualityGate, RalphConfig } from "./ralph_types.ts";
 import { defaultRalphConfig } from "./ralph_types.ts";
-import { loadThread, mkEvent, persistThread } from "./ralph_thread.ts";
+import { classifyResumableThread, loadThread, mkEvent, persistThread } from "./ralph_thread.ts";
 import type { Exit } from "./main.ts";
 
 const asString = (v: string | boolean | undefined): string | undefined =>
@@ -107,25 +107,138 @@ const parseGateFlags = (raw: string | boolean | undefined): QualityGate[] => {
   });
 };
 
+export type ResumableRun = {
+  readonly worktreeName: string;
+  readonly worktreePath: string;
+  readonly reason: "paused" | "human_input";
+  readonly updatedAt: string;
+  readonly humanInputReason?: string;
+  readonly humanInputContext?: string;
+};
+
+export const listResumableRuns = async (
+  baseDir: string,
+  repoRoot: string,
+): Promise<ReadonlyArray<ResumableRun>> => {
+  const repoId = await repoIdForRoot(repoRoot);
+  const repoWorktreesDir = pathJoin(baseDir, "worktrees", repoId);
+  try {
+    const st = await Deno.stat(repoWorktreesDir);
+    if (!st.isDirectory) return [];
+  } catch {
+    return [];
+  }
+
+  const runs: ResumableRun[] = [];
+  for await (const entry of Deno.readDir(repoWorktreesDir)) {
+    if (!entry.isDirectory) continue;
+    const worktreeName = entry.name;
+    const worktreePath = pathJoin(repoWorktreesDir, worktreeName);
+    const thread = await loadThread(pathJoin(worktreePath, ".macbox", "ralph"));
+    if (!thread) continue;
+    const resumable = classifyResumableThread(thread);
+    if (!resumable) continue;
+    runs.push({
+      worktreeName,
+      worktreePath,
+      reason: resumable.reason,
+      updatedAt: resumable.updatedAt,
+      humanInputReason: resumable.humanInputReason,
+      humanInputContext: resumable.humanInputContext,
+    });
+  }
+
+  runs.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  return runs;
+};
+
+export const formatResumableRuns = (runs: ReadonlyArray<ResumableRun>): string => {
+  if (runs.length === 0) return "ralph: no resumable runs found";
+  const lines: string[] = ["ralph: resumable runs"];
+  for (const run of runs) {
+    lines.push(`  - ${run.worktreeName} (${run.reason}) updated ${run.updatedAt}`);
+    if (run.reason === "human_input" && run.humanInputReason) {
+      lines.push(`    input: ${run.humanInputReason}`);
+    }
+    if (run.reason === "human_input" && run.humanInputContext) {
+      lines.push(`    context: ${run.humanInputContext}`);
+    }
+  }
+  return lines.join("\n");
+};
+
+export type DryRunSummary = {
+  readonly mode: "dry-run";
+  readonly action: "resume" | "start";
+  readonly worktreeName: string;
+  readonly worktreePath: string;
+  readonly stories: number;
+  readonly maxIterations: number;
+  readonly gates: ReadonlyArray<string>;
+  readonly agentTimeoutMs?: number;
+  readonly gateTimeoutMs?: number;
+  readonly prdCopyPath?: string;
+};
+
+export const buildDryRunSummary = (
+  args: {
+    readonly resume: boolean;
+    readonly worktreeName: string;
+    readonly worktreePath: string;
+    readonly stories: number;
+    readonly maxIterations: number;
+    readonly gateNames: ReadonlyArray<string>;
+    readonly agentTimeoutMs?: number;
+    readonly gateTimeoutMs?: number;
+    readonly prdCopyPath?: string;
+  },
+): DryRunSummary => ({
+  mode: "dry-run",
+  action: args.resume ? "resume" : "start",
+  worktreeName: args.worktreeName,
+  worktreePath: args.worktreePath,
+  stories: args.stories,
+  maxIterations: args.maxIterations,
+  gates: [...args.gateNames],
+  agentTimeoutMs: args.agentTimeoutMs,
+  gateTimeoutMs: args.gateTimeoutMs,
+  prdCopyPath: args.prdCopyPath,
+});
+
 export const ralphCmd = async (argv: ReadonlyArray<string>): Promise<Exit> => {
   const a = parseArgs(argv);
   const base = asString(a.flags.base) ?? defaultBaseDir();
   const repoHint = asString(a.flags.repo);
   const jsonOut = boolFlag(a.flags.json, false);
+  const dryRunFlag = boolFlag(a.flags["dry-run"], false);
+  const listResumableFlag = boolFlag(a.flags["list-resumable"], false);
   const resumeFlag = boolFlag(a.flags.resume, false);
   const requireApproval = boolFlag(a.flags["require-approval"], false);
   const maxFailuresFlag = asString(a.flags["max-failures"]);
   const agentTimeoutFlag = asString(a.flags["agent-timeout-ms"]);
   const gateTimeoutFlag = asString(a.flags["gate-timeout-ms"]);
 
+  if (dryRunFlag && listResumableFlag) {
+    throw new Error("ralph: --dry-run cannot be combined with --list-resumable");
+  }
+
+  const repo = await detectRepo(repoHint);
+
+  if (listResumableFlag) {
+    const runs = await listResumableRuns(base, repo.root);
+    if (jsonOut) {
+      console.log(JSON.stringify(runs, null, 2));
+    } else {
+      console.log(formatResumableRuns(runs));
+    }
+    return { code: 0 };
+  }
+
   // Positional argument: prompt text or path to prd.json (optional when resuming)
   const positional = a._[0];
   if (!positional && !resumeFlag) {
     throw new Error("ralph: requires a prompt string or path to prd.json (or --resume)");
   }
-
-  // Detect repo
-  const repo = await detectRepo(repoHint);
 
   // Resolve worktree name
   const worktreeFlag = asString(a.flags.worktree);
@@ -136,21 +249,6 @@ export const ralphCmd = async (argv: ReadonlyArray<string>): Promise<Exit> => {
   const worktreeName = worktreeFlag ??
     await nextWorktreeName({ baseDir: base, repoRoot: repo.root, prefix });
   const wtPath = await worktreeDir(base, repo.root, worktreeName);
-
-  // Create worktree (ralph owns the worktree, delegates agent execution to macbox)
-  if (!resumeFlag) {
-    const startPoint = asString(a.flags.branch) ?? "HEAD";
-    const wtBranch = `macbox/${worktreeName}`;
-    await ensureWorktree(repo.root, wtPath, wtBranch, startPoint);
-  }
-
-  // Ensure .macbox dirs for ralph state
-  const mp = `${wtPath}/.macbox`;
-  await ensureDir(`${mp}/home`);
-  await ensureDir(`${mp}/cache`);
-  await ensureDir(`${mp}/tmp`);
-  await ensureDir(`${mp}/logs`);
-  await ensureGitignoreInmacbox(wtPath);
 
   // Build macbox CLI args passed to each subprocess invocation.
   // Ralph calls `macbox --prompt "..." <macboxArgs>` for each agent iteration.
@@ -174,6 +272,7 @@ export const ralphCmd = async (argv: ReadonlyArray<string>): Promise<Exit> => {
   // Load or generate PRD
   let prd: Prd;
   let prdPath: string | undefined;
+  let writePrdToWorktree = false;
   if (resumeFlag && !positional) {
     const wtPrdPath = pathJoin(wtPath, "prd.json");
     if (await pathExists(wtPrdPath)) {
@@ -192,7 +291,7 @@ export const ralphCmd = async (argv: ReadonlyArray<string>): Promise<Exit> => {
         prdPath = sourcePath;
       } else {
         prdPath = pathJoin(wtPath, "prd.json");
-        await Deno.writeTextFile(prdPath, JSON.stringify(prd, null, 2) + "\n", { create: true });
+        writePrdToWorktree = true;
       }
     } else {
       prd = promptToPrd(resolved.prompt);
@@ -228,6 +327,49 @@ export const ralphCmd = async (argv: ReadonlyArray<string>): Promise<Exit> => {
     gateTimeoutMs: gateTimeoutMs && gateTimeoutMs > 0 ? gateTimeoutMs : undefined,
   };
 
+  if (dryRunFlag) {
+    const dryRunSummary = buildDryRunSummary({
+      resume: resumeFlag,
+      worktreeName,
+      worktreePath: wtPath,
+      stories: prd.userStories.length,
+      maxIterations: ralphConfig.maxIterations,
+      gateNames: ralphConfig.qualityGates.map((g) => g.name),
+      agentTimeoutMs: ralphConfig.agentTimeoutMs,
+      gateTimeoutMs: ralphConfig.gateTimeoutMs,
+      prdCopyPath: writePrdToWorktree ? prdPath : undefined,
+    });
+    if (jsonOut) {
+      console.log(JSON.stringify(dryRunSummary, null, 2));
+    } else {
+      console.log("ralph");
+      console.log(`  worktree:       ${dryRunSummary.worktreeName}`);
+      console.log(`  max-iterations: ${dryRunSummary.maxIterations}`);
+      console.log(`  stories:        ${dryRunSummary.stories}`);
+      if (dryRunSummary.gates.length > 0) {
+        console.log(`  gates:          ${dryRunSummary.gates.join(", ")}`);
+      }
+      if (dryRunSummary.agentTimeoutMs) {
+        console.log(`  agent-timeout:  ${dryRunSummary.agentTimeoutMs}ms`);
+      }
+      if (dryRunSummary.gateTimeoutMs) {
+        console.log(`  gate-timeout:   ${dryRunSummary.gateTimeoutMs}ms`);
+      }
+      console.log("  mode:           dry-run");
+      console.log(
+        `  action:         ${
+          dryRunSummary.action === "resume"
+            ? "would resume existing run"
+            : "would create worktree and start run"
+        }`,
+      );
+      if (dryRunSummary.prdCopyPath) {
+        console.log(`  prd-copy:       would copy PRD to ${dryRunSummary.prdCopyPath}`);
+      }
+    }
+    return { code: 0 };
+  }
+
   // Print summary
   console.log("ralph");
   console.log(`  worktree:       ${worktreeName}`);
@@ -241,6 +383,24 @@ export const ralphCmd = async (argv: ReadonlyArray<string>): Promise<Exit> => {
   }
   if (ralphConfig.gateTimeoutMs) {
     console.log(`  gate-timeout:   ${ralphConfig.gateTimeoutMs}ms`);
+  }
+
+  // Create worktree (ralph owns the worktree, delegates agent execution to macbox)
+  if (!resumeFlag) {
+    const startPoint = asString(a.flags.branch) ?? "HEAD";
+    const wtBranch = `macbox/${worktreeName}`;
+    await ensureWorktree(repo.root, wtPath, wtBranch, startPoint);
+  }
+
+  // Ensure .macbox dirs for ralph state
+  const mp = `${wtPath}/.macbox`;
+  await ensureDir(`${mp}/home`);
+  await ensureDir(`${mp}/cache`);
+  await ensureDir(`${mp}/tmp`);
+  await ensureDir(`${mp}/logs`);
+  await ensureGitignoreInmacbox(wtPath);
+  if (writePrdToWorktree && prdPath) {
+    await Deno.writeTextFile(prdPath, JSON.stringify(prd, null, 2) + "\n", { create: true });
   }
 
   // Install SIGINT handler for graceful pause

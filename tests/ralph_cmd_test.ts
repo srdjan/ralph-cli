@@ -1,5 +1,12 @@
 import { assert } from "./testutil.ts";
-import { readHumanInputResponse, resolvePositionalInput } from "../src/ralph_cmd.ts";
+import {
+  buildDryRunSummary,
+  formatResumableRuns,
+  listResumableRuns,
+  readHumanInputResponse,
+  resolvePositionalInput,
+} from "../src/ralph_cmd.ts";
+import { repoIdForRoot } from "../src/paths.ts";
 
 const textStream = (chunks: ReadonlyArray<string>): ReadableStream<Uint8Array> => {
   const enc = new TextEncoder();
@@ -56,4 +63,101 @@ Deno.test("readHumanInputResponse reads multiline input until '.' terminator", a
 Deno.test("readHumanInputResponse falls back to EOF when no terminator line", async () => {
   const response = await readHumanInputResponse(textStream(["Single line response"]));
   assert(response === "Single line response", "expected EOF-based response");
+});
+
+Deno.test("listResumableRuns returns paused and human-input worktrees", async () => {
+  const base = await Deno.makeTempDir({ prefix: "ralph-list-resumable-" });
+  const repoRoot = "/tmp/example-repo";
+  const repoId = await repoIdForRoot(repoRoot);
+  const repoWorktrees = `${base}/worktrees/${repoId}`;
+
+  const writeThread = async (name: string, thread: unknown) => {
+    const ralphDir = `${repoWorktrees}/${name}/.macbox/ralph`;
+    await Deno.mkdir(ralphDir, { recursive: true });
+    await Deno.writeTextFile(`${ralphDir}/thread.json`, JSON.stringify(thread, null, 2));
+  };
+
+  try {
+    await writeThread("ralph-1", {
+      schema: "macbox.ralph.thread.v1",
+      events: [
+        { type: "thread_started", timestamp: "2026-02-10T10:00:00.000Z", data: {} },
+        {
+          type: "thread_completed",
+          timestamp: "2026-02-10T10:01:00.000Z",
+          data: { reason: "paused" },
+        },
+      ],
+    });
+    await writeThread("ralph-2", {
+      schema: "macbox.ralph.thread.v1",
+      events: [
+        { type: "thread_started", timestamp: "2026-02-10T10:00:00.000Z", data: {} },
+        {
+          type: "human_input_requested",
+          timestamp: "2026-02-10T10:02:00.000Z",
+          data: { reason: "Need API choice", context: "Choose provider" },
+        },
+        {
+          type: "thread_completed",
+          timestamp: "2026-02-10T10:03:00.000Z",
+          data: { reason: "human_input" },
+        },
+      ],
+    });
+    await writeThread("ralph-3", {
+      schema: "macbox.ralph.thread.v1",
+      events: [
+        { type: "thread_started", timestamp: "2026-02-10T10:00:00.000Z", data: {} },
+        {
+          type: "thread_completed",
+          timestamp: "2026-02-10T10:04:00.000Z",
+          data: { reason: "all_passed" },
+        },
+      ],
+    });
+
+    const runs = await listResumableRuns(base, repoRoot);
+    assert(runs.length === 2, "expected 2 resumable runs");
+    assert(runs[0].worktreeName === "ralph-2", "expected newest run first");
+    assert(runs[0].reason === "human_input", "expected human_input reason");
+    assert(runs[0].humanInputReason === "Need API choice", "expected human input reason");
+    assert(runs[1].worktreeName === "ralph-1", "expected paused run second");
+  } finally {
+    await Deno.remove(base, { recursive: true });
+  }
+});
+
+Deno.test("formatResumableRuns renders human input details", () => {
+  const output = formatResumableRuns([
+    {
+      worktreeName: "ralph-9",
+      worktreePath: "/tmp/wt",
+      reason: "human_input",
+      updatedAt: "2026-02-10T11:00:00.000Z",
+      humanInputReason: "Need architecture decision",
+      humanInputContext: "Two valid options",
+    },
+  ]);
+  assert(output.includes("ralph-9"), "expected worktree name");
+  assert(output.includes("Need architecture decision"), "expected input reason");
+  assert(output.includes("Two valid options"), "expected input context");
+});
+
+Deno.test("buildDryRunSummary captures preview metadata", () => {
+  const summary = buildDryRunSummary({
+    resume: true,
+    worktreeName: "ralph-5",
+    worktreePath: "/tmp/worktree/ralph-5",
+    stories: 3,
+    maxIterations: 12,
+    gateNames: ["lint", "test"],
+    agentTimeoutMs: 1000,
+    gateTimeoutMs: 2000,
+    prdCopyPath: "/tmp/worktree/ralph-5/prd.json",
+  });
+  assert(summary.mode === "dry-run", "expected dry-run mode");
+  assert(summary.action === "resume", "expected resume action");
+  assert(summary.gates.length === 2, "expected gate names");
+  assert(summary.prdCopyPath?.endsWith("/prd.json"), "expected prd copy path");
 });

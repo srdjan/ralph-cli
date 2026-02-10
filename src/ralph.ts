@@ -75,18 +75,32 @@ export const validatePrd = (raw: unknown): Prd => {
   const stories = Array.isArray(raw.userStories) ? raw.userStories : [];
   if (stories.length === 0) throw new Error("prd.userStories must be a non-empty array");
 
+  const seenIds = new Set<string>();
   const userStories: Story[] = stories.map((s: unknown, i: number) => {
     if (!isObj(s)) throw new Error(`prd.userStories[${i}] must be an object`);
-    const id = typeof s.id === "string" ? s.id : `US-${String(i + 1).padStart(3, "0")}`;
-    const title = typeof s.title === "string" ? s.title : "";
+    const id = typeof s.id === "string" && s.id.trim().length > 0
+      ? s.id.trim()
+      : `US-${String(i + 1).padStart(3, "0")}`;
+    const title = typeof s.title === "string" ? s.title.trim() : "";
     const desc = typeof s.description === "string" ? s.description : title;
     const ac = Array.isArray(s.acceptanceCriteria)
-      ? (s.acceptanceCriteria as unknown[]).filter((x) => typeof x === "string") as string[]
+      ? (s.acceptanceCriteria as unknown[])
+        .filter((x) => typeof x === "string")
+        .map((x) => (x as string).trim())
+        .filter((x) => x.length > 0) as string[]
       : [];
-    const priority = typeof s.priority === "number" ? s.priority : i + 1;
+    let priority = i + 1;
+    if (s.priority !== undefined) {
+      if (typeof s.priority !== "number" || !Number.isFinite(s.priority) || s.priority <= 0) {
+        throw new Error(`prd.userStories[${i}] has invalid priority (must be a positive number)`);
+      }
+      priority = s.priority;
+    }
     const passes = typeof s.passes === "boolean" ? s.passes : false;
     const notes = typeof s.notes === "string" ? s.notes : undefined;
     if (!title) throw new Error(`prd.userStories[${i}] missing title`);
+    if (seenIds.has(id)) throw new Error(`prd.userStories[${i}] duplicate id: ${id}`);
+    seenIds.add(id);
     return { id, title, description: desc, acceptanceCriteria: ac, priority, passes, notes };
   });
 
@@ -657,6 +671,26 @@ export const executeQualityGate = async (
   };
 };
 
+export const formatGateFailureSummary = (
+  gate: QualityGate,
+  result: GateResult,
+  maxStderrChars = 400,
+): string => {
+  const timeoutNote = result.timedOut ? " (timed out)" : "";
+  const stderr = (result.stderr ?? "").trim();
+  const excerpt = stderr.length === 0
+    ? "no stderr output"
+    : stderr.length <= maxStderrChars
+    ? stderr
+    : `${stderr.slice(0, maxStderrChars)}...`;
+
+  return [
+    `ralph: gate '${gate.name}' failed${timeoutNote} (exit ${result.exitCode})`,
+    `  cmd: ${gate.cmd}`,
+    `  stderr: ${excerpt.replaceAll("\n", " ")}`,
+  ].join("\n");
+};
+
 /** Execute git commit in the worktree. */
 export const executeCommit = async (
   worktreePath: string,
@@ -1040,7 +1074,7 @@ const runLoop = async (
         );
 
         if (!result.passed) {
-          console.error(`ralph: gate '${gate.name}' failed (exit ${result.exitCode})`);
+          console.error(formatGateFailureSummary(gate, result));
           if (!gate.continueOnFail) {
             const shouldStop = await completeFailedIteration(
               storyId,

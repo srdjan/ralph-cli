@@ -46,6 +46,15 @@ export type RalphThread = {
   readonly events: ReadonlyArray<RalphEvent>;
 };
 
+export type ResumableThreadReason = "paused" | "human_input";
+
+export type ResumableThreadInfo = {
+  readonly reason: ResumableThreadReason;
+  readonly updatedAt: string;
+  readonly humanInputReason?: string;
+  readonly humanInputContext?: string;
+};
+
 // ---------------------------------------------------------------------------
 // Constructors
 // ---------------------------------------------------------------------------
@@ -426,4 +435,30 @@ export const loadThread = async (ralphDir: string): Promise<RalphThread | null> 
   } catch {
     return null;
   }
+};
+
+/** Classify whether a thread can be resumed and why. */
+export const classifyResumableThread = (thread: RalphThread): ResumableThreadInfo | null => {
+  const last = thread.events.at(-1);
+  if (!last) return null;
+  if (last.type !== "thread_completed") return null;
+
+  const reason = last.data.reason;
+  if (reason === "paused") {
+    return { reason: "paused", updatedAt: last.timestamp };
+  }
+  if (reason === "human_input") {
+    const requested = thread.events.findLast((e) => e.type === "human_input_requested");
+    return {
+      reason: "human_input",
+      updatedAt: last.timestamp,
+      humanInputReason: typeof requested?.data.reason === "string"
+        ? requested.data.reason
+        : undefined,
+      humanInputContext: typeof requested?.data.context === "string"
+        ? requested.data.context
+        : undefined,
+    };
+  }
+  return null;
 };
