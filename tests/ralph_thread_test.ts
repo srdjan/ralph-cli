@@ -580,11 +580,21 @@ Deno.test("deriveIterations captures phase_completed exit codes", () => {
   );
   thread = appendEvent(
     thread,
-    mkEvent("phase_completed", { phase: "brainstorm", exitCode: 0, stdout: "ideas" }),
+    mkEvent("phase_completed", {
+      phase: "brainstorm",
+      exitCode: 0,
+      durationMs: 10,
+      stdout: "ideas",
+    }),
   );
   thread = appendEvent(
     thread,
-    mkEvent("phase_completed", { phase: "incorporate_aar", exitCode: 0, stdout: "final" }),
+    mkEvent("phase_completed", {
+      phase: "incorporate_aar",
+      exitCode: 0,
+      durationMs: 20,
+      stdout: "final",
+    }),
   );
   thread = appendEvent(
     thread,
@@ -594,6 +604,11 @@ Deno.test("deriveIterations captures phase_completed exit codes", () => {
   assert(state.iterations.length === 1, "expected 1 iteration");
   assert(state.iterations[0].agentExitCode === 0, "expected exit code 0 from last phase");
   assert(state.iterations[0].agentStdout === "final", "expected stdout from last phase");
+  assert(state.iterations[0].phaseDurations?.brainstorm === 10, "expected brainstorm duration");
+  assert(
+    state.iterations[0].phaseDurations?.incorporate_aar === 20,
+    "expected incorporate_aar duration",
+  );
 });
 
 Deno.test("classifyResumableThread returns paused info", () => {

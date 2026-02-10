@@ -474,6 +474,176 @@ const persistState = async (ralphDir: string, state: RalphState) => {
   await Deno.writeTextFile(file, JSON.stringify(state, null, 2) + "\n", { create: true });
 };
 
+const sanitizeFilePart = (raw: string): string => {
+  const s = raw.trim().replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^_+|_+$/g, "");
+  return s.length > 0 ? s : "unknown";
+};
+
+const findLastIterationStartIndex = (thread: RalphThread, iteration: number): number => {
+  for (let i = thread.events.length - 1; i >= 0; i--) {
+    const ev = thread.events[i];
+    if (ev.type === "iteration_started" && ev.data.iteration === iteration) return i;
+  }
+  return -1;
+};
+
+const eventsForIteration = (
+  thread: RalphThread,
+  iteration: number,
+): ReadonlyArray<RalphThread["events"][number]> => {
+  const startIdx = findLastIterationStartIndex(thread, iteration);
+  if (startIdx < 0) return [];
+  let endIdx = thread.events.length;
+  for (let i = startIdx + 1; i < thread.events.length; i++) {
+    if (thread.events[i].type === "iteration_started") {
+      endIdx = i;
+      break;
+    }
+  }
+  return thread.events.slice(startIdx, endIdx);
+};
+
+export type FailureArtifactPayload = {
+  readonly createdAt: string;
+  readonly iteration: number;
+  readonly storyId: string;
+  readonly reason: string;
+  readonly agent?: {
+    readonly exitCode: number;
+    readonly durationMs?: number;
+    readonly stdout?: string;
+    readonly stderr?: string;
+  };
+  readonly phases: ReadonlyArray<{
+    readonly phase?: string;
+    readonly role?: string;
+    readonly agent?: string;
+    readonly exitCode: number;
+    readonly durationMs?: number;
+    readonly stdout?: string;
+    readonly stderr?: string;
+  }>;
+  readonly gates: ReadonlyArray<{
+    readonly gateIndex: number;
+    readonly name: string;
+    readonly exitCode: number;
+    readonly durationMs?: number;
+    readonly timedOut?: boolean;
+    readonly passed: boolean;
+    readonly stdout?: string;
+    readonly stderr?: string;
+  }>;
+  readonly errors: ReadonlyArray<{
+    readonly source?: string;
+    readonly message?: string;
+    readonly phase?: string;
+  }>;
+};
+
+export const buildFailureArtifactPayload = (
+  thread: RalphThread,
+  iteration: number,
+  storyId: string,
+  reason: string,
+): FailureArtifactPayload => {
+  const iterEvents = eventsForIteration(thread, iteration);
+  const lastAgent = iterEvents.findLast((e) => e.type === "agent_completed");
+  const phaseEvents = iterEvents.filter((e) => e.type === "phase_completed");
+  const gateEvents = iterEvents.filter((e) => e.type === "gate_completed");
+  const errorEvents = iterEvents.filter((e) => e.type === "error");
+
+  return {
+    createdAt: isoNow(),
+    iteration,
+    storyId,
+    reason,
+    agent: lastAgent
+      ? {
+        exitCode: (lastAgent.data.exitCode as number) ?? 1,
+        durationMs: typeof lastAgent.data.durationMs === "number"
+          ? lastAgent.data.durationMs
+          : undefined,
+        stdout: lastAgent.data.stdout as string | undefined,
+        stderr: lastAgent.data.stderr as string | undefined,
+      }
+      : undefined,
+    phases: phaseEvents.map((e) => ({
+      phase: e.data.phase as string | undefined,
+      role: e.data.role as string | undefined,
+      agent: e.data.agent as string | undefined,
+      exitCode: (e.data.exitCode as number) ?? 1,
+      durationMs: typeof e.data.durationMs === "number" ? e.data.durationMs : undefined,
+      stdout: e.data.stdout as string | undefined,
+      stderr: e.data.stderr as string | undefined,
+    })),
+    gates: gateEvents.map((e) => {
+      const result = e.data.result as GateResult;
+      return {
+        gateIndex: (e.data.gateIndex as number) ?? 0,
+        name: result.name,
+        exitCode: result.exitCode,
+        durationMs: result.durationMs,
+        timedOut: result.timedOut,
+        passed: result.passed,
+        stdout: result.stdout,
+        stderr: result.stderr,
+      };
+    }),
+    errors: errorEvents.map((e) => ({
+      source: e.data.source as string | undefined,
+      message: e.data.message as string | undefined,
+      phase: e.data.phase as string | undefined,
+    })),
+  };
+};
+
+const writeIfNonEmpty = async (path: string, text: string | undefined): Promise<void> => {
+  if (!text || text.length === 0) return;
+  await Deno.writeTextFile(path, text, { create: true });
+};
+
+const persistFailureArtifacts = async (
+  ralphDir: string,
+  thread: RalphThread,
+  iteration: number,
+  storyId: string,
+  reason: string,
+): Promise<void> => {
+  const payload = buildFailureArtifactPayload(thread, iteration, storyId, reason);
+  const artifactDir = pathJoin(
+    ralphDir,
+    "artifacts",
+    `iteration-${String(iteration).padStart(3, "0")}-${sanitizeFilePart(storyId)}`,
+  );
+  await ensureDir(artifactDir);
+  await Deno.writeTextFile(
+    pathJoin(artifactDir, "failure.json"),
+    JSON.stringify(payload, null, 2) + "\n",
+    { create: true },
+  );
+
+  await writeIfNonEmpty(pathJoin(artifactDir, "agent.stdout.txt"), payload.agent?.stdout);
+  await writeIfNonEmpty(pathJoin(artifactDir, "agent.stderr.txt"), payload.agent?.stderr);
+
+  for (let i = 0; i < payload.phases.length; i++) {
+    const p = payload.phases[i];
+    const phaseLabel = sanitizeFilePart(p.phase ?? `phase_${i + 1}`);
+    const base = pathJoin(artifactDir, `phase-${String(i + 1).padStart(2, "0")}-${phaseLabel}`);
+    await writeIfNonEmpty(`${base}.stdout.txt`, p.stdout);
+    await writeIfNonEmpty(`${base}.stderr.txt`, p.stderr);
+  }
+
+  for (const g of payload.gates) {
+    const gateLabel = sanitizeFilePart(g.name);
+    const base = pathJoin(
+      artifactDir,
+      `gate-${String(g.gateIndex + 1).padStart(2, "0")}-${gateLabel}`,
+    );
+    await writeIfNonEmpty(`${base}.stdout.txt`, g.stdout);
+    await writeIfNonEmpty(`${base}.stderr.txt`, g.stderr);
+  }
+};
+
 /** Update a single story's passes field in the prd.json file. */
 const updatePrdFile = async (prdPath: string, storyId: string): Promise<Prd> => {
   const text = await Deno.readTextFile(prdPath);
@@ -639,6 +809,7 @@ export const executeQualityGate = async (
   worktreePath: string,
   timeoutMs?: number,
 ): Promise<GateResult> => {
+  const startedAtMs = Date.now();
   const child = new Deno.Command("bash", {
     args: ["-lc", gate.cmd],
     cwd: worktreePath,
@@ -664,6 +835,7 @@ export const executeQualityGate = async (
     clearActiveSubprocess(child);
   }
   const td = new TextDecoder();
+  const durationMs = Math.max(0, Date.now() - startedAtMs);
   const exitCode = timedOut && out.code === 0 ? 124 : out.code;
   const stderr = td.decode(out.stderr).trimEnd();
   const timeoutStderr = timedOut
@@ -672,6 +844,7 @@ export const executeQualityGate = async (
   return {
     name: gate.name,
     exitCode,
+    durationMs,
     stdout: td.decode(out.stdout).trimEnd(),
     stderr: timeoutStderr,
     timedOut,
@@ -787,6 +960,21 @@ const runLoop = async (
         reason,
       }),
     );
+
+    try {
+      await persistFailureArtifacts(ralphDir, thread, iteration, storyId, reason);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      thread = appendEvent(
+        thread,
+        mkEvent("error", {
+          source: "failure_artifacts",
+          message: msg,
+          recoverable: true,
+        }),
+      );
+      console.error(`ralph: failed to persist failure artifacts: ${msg}`);
+    }
 
     const prd = threadToPrd(thread);
     const storyForProgress = currentStory ?? prd.userStories.find((s) => s.id === storyId) ?? null;
@@ -917,6 +1105,7 @@ const runLoop = async (
             console.error(`ralph: phase ${phase} agent invocation failed: ${msg}`);
             agentResult = { code: 1, stdout: "", stderr: msg };
           }
+          const phaseDurationMs = Math.max(0, Date.now() - phaseStartedAtMs);
           const phaseElapsed = formatElapsedMs(phaseStartedAtMs);
           const phaseTimeout = agentResult.timedOut ? ", timed out" : "";
           console.error(
@@ -933,6 +1122,7 @@ const runLoop = async (
               storyId: story.id,
               iteration,
               exitCode: agentResult.code,
+              durationMs: phaseDurationMs,
               stdout: agentResult.stdout,
               stderr: agentResult.stderr,
             }),
@@ -1010,6 +1200,7 @@ const runLoop = async (
           console.error(`ralph: agent invocation failed: ${msg}`);
           agentResult = { code: 1, stdout: "", stderr: msg };
         }
+        const agentDurationMs = Math.max(0, Date.now() - agentStartedAtMs);
         const agentElapsed = formatElapsedMs(agentStartedAtMs);
         const agentTimeout = agentResult.timedOut ? ", timed out" : "";
         console.error(
@@ -1025,6 +1216,7 @@ const runLoop = async (
           mkEvent("agent_completed", {
             storyId: story.id,
             exitCode: agentResult.code,
+            durationMs: agentDurationMs,
             stdout: agentResult.stdout,
             stderr: agentResult.stderr,
             completionSignal,
@@ -1083,9 +1275,8 @@ const runLoop = async (
           }),
         );
 
-        const gateStartedAtMs = Date.now();
         const result = await executeQualityGate(gate, worktreePath, config.gateTimeoutMs);
-        const gateElapsed = formatElapsedMs(gateStartedAtMs);
+        const gateElapsed = `${result.durationMs ?? 0}ms`;
         iterationGateResults.push(result);
 
         thread = appendEvent(

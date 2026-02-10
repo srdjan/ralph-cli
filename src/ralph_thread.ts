@@ -136,6 +136,7 @@ type IterationBuilder = {
   storyTitle: string;
   agentExitCode: number;
   agentStdout?: string;
+  phaseDurations: Partial<Record<MultiAgentPhase, number>>;
   gateResults: GateResult[];
   committed: boolean;
   completionSignal: boolean;
@@ -156,6 +157,7 @@ const deriveIterations = (thread: RalphThread): IterationResult[] => {
           storyTitle: event.data.storyTitle as string,
           agentExitCode: 1,
           gateResults: [],
+          phaseDurations: {},
           committed: false,
           completionSignal: false,
           startedAt: event.timestamp,
@@ -176,6 +178,11 @@ const deriveIterations = (thread: RalphThread): IterationResult[] => {
           // iteration's effective agent exit code.
           current.agentExitCode = event.data.exitCode as number;
           current.agentStdout = event.data.stdout as string | undefined;
+          const phase = event.data.phase as MultiAgentPhase | undefined;
+          const durationMs = event.data.durationMs;
+          if (phase && typeof durationMs === "number" && Number.isFinite(durationMs)) {
+            current.phaseDurations[phase] = durationMs;
+          }
         }
         break;
 
@@ -194,12 +201,16 @@ const deriveIterations = (thread: RalphThread): IterationResult[] => {
       case "iteration_completed": {
         if (current) {
           const allGatesPassed = (event.data.allGatesPassed as boolean) ?? false;
+          const phaseDurations = Object.keys(current.phaseDurations).length > 0
+            ? current.phaseDurations
+            : undefined;
           results.push({
             iteration: current.iteration,
             storyId: current.storyId,
             storyTitle: current.storyTitle,
             agentExitCode: current.agentExitCode,
             agentStdout: current.agentStdout,
+            phaseDurations,
             gateResults: current.gateResults,
             allGatesPassed,
             committed: current.committed,

@@ -21,8 +21,7 @@ export const detectRepo = async (hint?: string): Promise<RepoInfo> => {
     { cwd, label: "ralph: git-common-dir" },
   );
   // Resolve relative paths to absolute
-  const resolve = (p: string) =>
-    p.startsWith("/") ? p : `${root}/${p}`.replaceAll("//", "/");
+  const resolve = (p: string) => p.startsWith("/") ? p : `${root}/${p}`.replaceAll("//", "/");
   return {
     root: root.trim(),
     gitDir: resolve(gitDir.trim()),
@@ -59,4 +58,23 @@ export const ensureWorktree = async (
       { cwd: repoRoot, label: "ralph: attach worktree" },
     );
   }
+};
+
+export const removeWorktree = async (
+  repoRoot: string,
+  worktreePath: string,
+  force = true,
+): Promise<void> => {
+  const args = ["git", "worktree", "remove"];
+  if (force) args.push("--force");
+  args.push(worktreePath);
+  await mustExec(args, { cwd: repoRoot, label: "ralph: remove worktree" });
+};
+
+export const worktreeHasUncommittedChanges = async (
+  worktreePath: string,
+): Promise<boolean> => {
+  const res = await exec(["git", "status", "--porcelain"], { cwd: worktreePath, quiet: true });
+  if (res.code !== 0) return true;
+  return (res.stdout ?? "").trim().length > 0;
 };

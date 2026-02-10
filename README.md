@@ -28,7 +28,10 @@ deno task compile
 
 ## Usage
 
-Ralph takes a positional argument: either a prompt string or a path to a `prd.json` file.
+Ralph takes a positional argument: either a prompt string or a path to a `prd.json` file. By
+default, each new non-resume run prunes a small number of stale worktrees (terminally completed runs
+older than 14 days, or missing-thread worktrees older than 30 days), and skips any worktree that has
+uncommitted changes.
 
 ```bash
 # Run with a PRD file and quality gates
@@ -43,6 +46,7 @@ ralph --resume --worktree ralph-1
 
 # Resume latest paused/human-input run automatically
 ralph --resume
+# If multiple resumable runs exist in a terminal, Ralph prompts you to choose one.
 
 # List resumable runs for the current repo
 ralph --list-resumable
@@ -52,6 +56,9 @@ ralph prd.json --dry-run
 
 # With macbox sandbox options
 ralph prd.json --preset fullstack-typescript --block-network
+
+# Disable automatic stale worktree pruning for this run
+ralph prd.json --no-prune
 ```
 
 ### Flags
@@ -69,6 +76,7 @@ ralph <prompt|prd.json> [options]
   --resume                  Resume a previous run (auto-selects latest if no --worktree)
   --list-resumable          List paused/human-input runs for the current repo
   --dry-run                 Preview run setup without side effects
+  --no-prune                Disable automatic stale worktree pruning
   --worktree <name>         Named worktree
   --branch <ref>            Git ref for new worktrees (default: HEAD)
   --preset <name>           macbox preset to apply
@@ -79,6 +87,7 @@ ralph <prompt|prd.json> [options]
   --repo <path>             Repository path
   --base <path>             Base directory for worktrees
   --json                    Output final state as JSON
+                            (suppresses non-JSON stdout during run)
 ```
 
 ### PRD format
@@ -104,14 +113,21 @@ ralph <prompt|prd.json> [options]
 
 ## How it works
 
-1. Ralph creates a git worktree for isolation
-2. Selects the highest-priority incomplete story
-3. Builds a structured prompt with story details, progress history, and instructions
-4. Calls `macbox --prompt "..." --env "MACBOX_RALPH_ITERATION=1,..." <args>` as a subprocess
-5. Runs quality gates against the worktree
-6. If all gates pass: commits changes, marks story done, moves to next story
-7. If gates fail: retries with failure context in the next iteration
-8. Continues until all stories pass, max iterations reached, or human input requested
+1. Ralph prunes stale completed/abandoned worktrees (safe, bounded cleanup)
+2. Ralph creates a git worktree for isolation
+3. Selects the highest-priority incomplete story
+4. Builds a structured prompt with story details, progress history, and instructions
+5. Calls `macbox --prompt "..." --env "MACBOX_RALPH_ITERATION=1,..." <args>` as a subprocess
+6. Runs quality gates against the worktree
+7. If all gates pass: commits changes, marks story done, moves to next story
+8. If gates fail: retries with failure context in the next iteration
+9. Continues until all stories pass, max iterations reached, or human input requested
+
+Phase and gate durations are persisted in `.macbox/ralph/thread.json` and
+`.macbox/ralph/state.json`.
+
+Failure diagnostics are written to `.macbox/ralph/artifacts/iteration-*/failure.json` with captured
+agent/phase/gate outputs for failed iterations.
 
 ### Multi-agent mode
 

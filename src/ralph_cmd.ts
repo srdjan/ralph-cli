@@ -2,7 +2,12 @@
 // Delegates sandboxed agent execution to macbox as a subprocess.
 
 import { parseArgs } from "./mini_args.ts";
-import { detectRepo, ensureWorktree } from "./git.ts";
+import {
+  detectRepo,
+  ensureWorktree,
+  removeWorktree,
+  worktreeHasUncommittedChanges,
+} from "./git.ts";
 import { defaultBaseDir, repoIdForRoot, worktreeDir } from "./paths.ts";
 import { ensureDir, ensureGitignoreInmacbox } from "./fs.ts";
 import { nextWorktreeName } from "./worktree_naming.ts";
@@ -18,7 +23,13 @@ import {
 } from "./ralph.ts";
 import type { Prd, QualityGate, RalphConfig } from "./ralph_types.ts";
 import { defaultRalphConfig } from "./ralph_types.ts";
-import { classifyResumableThread, loadThread, mkEvent, persistThread } from "./ralph_thread.ts";
+import {
+  classifyResumableThread,
+  loadThread,
+  mkEvent,
+  persistThread,
+  type RalphThread,
+} from "./ralph_thread.ts";
 import type { Exit } from "./main.ts";
 
 const asString = (v: string | boolean | undefined): string | undefined =>
@@ -38,6 +49,10 @@ const pathExists = async (p: string): Promise<boolean> => {
     return false;
   }
 };
+
+const DEFAULT_COMPLETED_PRUNE_DAYS = 14;
+const DEFAULT_ABANDONED_PRUNE_DAYS = 30;
+const DEFAULT_MAX_PRUNED_PER_RUN = 5;
 
 type PositionalInputResolution =
   | { readonly kind: "prompt"; readonly prompt: string }
@@ -116,6 +131,14 @@ export type ResumableRun = {
   readonly humanInputContext?: string;
 };
 
+export type PruneCategory = "completed" | "abandoned";
+
+export type PruneClassification = {
+  readonly category: PruneCategory;
+  readonly reason: string;
+  readonly updatedAt: string;
+};
+
 export const listResumableRuns = async (
   baseDir: string,
   repoRoot: string,
@@ -167,6 +190,142 @@ export const formatResumableRuns = (runs: ReadonlyArray<ResumableRun>): string =
   return lines.join("\n");
 };
 
+const parseIsoMs = (iso: string): number | null => {
+  const n = Date.parse(iso);
+  return Number.isFinite(n) ? n : null;
+};
+
+const olderThan = (iso: string, maxAgeMs: number, nowMs: number): boolean => {
+  const ts = parseIsoMs(iso);
+  return ts !== null && (nowMs - ts) >= maxAgeMs;
+};
+
+const worktreeUpdatedAtFromStat = (st: Deno.FileInfo): string | null => {
+  const m = st.mtime?.getTime();
+  if (m === undefined) return null;
+  return new Date(m).toISOString();
+};
+
+const isTerminalCompletionReason = (reason: string | undefined): boolean =>
+  reason === "all_passed" || reason === "max_iterations" || reason === "completion_signal";
+
+export const classifyStaleWorktree = (
+  args: {
+    readonly thread: RalphThread | null;
+    readonly worktreeUpdatedAt?: string;
+    readonly nowMs: number;
+    readonly completedMaxAgeMs: number;
+    readonly abandonedMaxAgeMs: number;
+  },
+): PruneClassification | null => {
+  if (args.thread) {
+    const last = args.thread.events.at(-1);
+    if (!last || last.type !== "thread_completed") return null;
+    const reason = typeof last.data.reason === "string" ? last.data.reason : undefined;
+    if (!isTerminalCompletionReason(reason)) return null;
+    if (!olderThan(last.timestamp, args.completedMaxAgeMs, args.nowMs)) return null;
+    return { category: "completed", reason: reason!, updatedAt: last.timestamp };
+  }
+
+  if (
+    args.worktreeUpdatedAt &&
+    olderThan(args.worktreeUpdatedAt, args.abandonedMaxAgeMs, args.nowMs)
+  ) {
+    return { category: "abandoned", reason: "missing_thread", updatedAt: args.worktreeUpdatedAt };
+  }
+
+  return null;
+};
+
+export type PruneResult = {
+  readonly scanned: number;
+  readonly pruned: number;
+  readonly skippedDirty: number;
+  readonly removed: ReadonlyArray<{
+    readonly worktreeName: string;
+    readonly category: PruneCategory;
+    readonly reason: string;
+  }>;
+};
+
+export const pruneStaleWorktrees = async (
+  baseDir: string,
+  repoRoot: string,
+  opts?: {
+    readonly nowMs?: number;
+    readonly completedPruneDays?: number;
+    readonly abandonedPruneDays?: number;
+    readonly maxPrunedPerRun?: number;
+  },
+): Promise<PruneResult> => {
+  const repoId = await repoIdForRoot(repoRoot);
+  const repoWorktreesDir = pathJoin(baseDir, "worktrees", repoId);
+  try {
+    const st = await Deno.stat(repoWorktreesDir);
+    if (!st.isDirectory) return { scanned: 0, pruned: 0, skippedDirty: 0, removed: [] };
+  } catch {
+    return { scanned: 0, pruned: 0, skippedDirty: 0, removed: [] };
+  }
+
+  const nowMs = opts?.nowMs ?? Date.now();
+  const completedPruneDays = opts?.completedPruneDays ?? DEFAULT_COMPLETED_PRUNE_DAYS;
+  const abandonedPruneDays = opts?.abandonedPruneDays ?? DEFAULT_ABANDONED_PRUNE_DAYS;
+  const maxPrunedPerRun = opts?.maxPrunedPerRun ?? DEFAULT_MAX_PRUNED_PER_RUN;
+  const completedMaxAgeMs = completedPruneDays * 24 * 60 * 60 * 1000;
+  const abandonedMaxAgeMs = abandonedPruneDays * 24 * 60 * 60 * 1000;
+
+  let scanned = 0;
+  let skippedDirty = 0;
+  const removed: Array<{ worktreeName: string; category: PruneCategory; reason: string }> = [];
+  for await (const entry of Deno.readDir(repoWorktreesDir)) {
+    if (!entry.isDirectory) continue;
+    scanned++;
+    if (removed.length >= maxPrunedPerRun) continue;
+
+    const worktreeName = entry.name;
+    const worktreePath = pathJoin(repoWorktreesDir, worktreeName);
+    const thread = await loadThread(pathJoin(worktreePath, ".macbox", "ralph"));
+    let worktreeUpdatedAt: string | undefined;
+    try {
+      const st = await Deno.stat(worktreePath);
+      worktreeUpdatedAt = worktreeUpdatedAtFromStat(st) ?? undefined;
+    } catch {
+      worktreeUpdatedAt = undefined;
+    }
+    const classification = classifyStaleWorktree({
+      thread,
+      worktreeUpdatedAt,
+      nowMs,
+      completedMaxAgeMs,
+      abandonedMaxAgeMs,
+    });
+    if (!classification) continue;
+
+    if (await worktreeHasUncommittedChanges(worktreePath)) {
+      skippedDirty++;
+      continue;
+    }
+
+    try {
+      await removeWorktree(repoRoot, worktreePath, true);
+      removed.push({
+        worktreeName,
+        category: classification.category,
+        reason: classification.reason,
+      });
+    } catch {
+      // Ignore prune failures; keep worktree intact.
+    }
+  }
+
+  return {
+    scanned,
+    pruned: removed.length,
+    skippedDirty,
+    removed,
+  };
+};
+
 export type DryRunSummary = {
   readonly mode: "dry-run";
   readonly action: "resume" | "start";
@@ -212,9 +371,29 @@ export type ResumeTarget = {
   readonly reason?: "paused" | "human_input";
 };
 
+const isInteractiveTty = (): boolean => {
+  try {
+    return Deno.stdin.isTerminal() && Deno.stdout.isTerminal();
+  } catch {
+    return false;
+  }
+};
+
+export const parseResumeSelectionIndex = (
+  raw: string | null | undefined,
+  runCount: number,
+): number | null => {
+  const text = (raw ?? "").trim();
+  if (text.length === 0) return 0;
+  const n = Number(text);
+  if (!Number.isInteger(n) || n < 1 || n > runCount) return null;
+  return n - 1;
+};
+
 export const selectResumeTarget = (
   worktreeFlag: string | undefined,
   runs: ReadonlyArray<ResumableRun>,
+  selectedIndex?: number,
 ): ResumeTarget => {
   if (worktreeFlag) {
     return {
@@ -225,6 +404,18 @@ export const selectResumeTarget = (
   }
   if (runs.length === 0) {
     throw new Error("ralph: no resumable runs found. Use --list-resumable to inspect.");
+  }
+  if (selectedIndex !== undefined) {
+    if (!Number.isInteger(selectedIndex) || selectedIndex < 0 || selectedIndex >= runs.length) {
+      throw new Error(`ralph: invalid resume selection index: ${selectedIndex}`);
+    }
+    const run = runs[selectedIndex];
+    return {
+      worktreeName: run.worktreeName,
+      autoSelected: false,
+      resumableCount: runs.length,
+      reason: run.reason,
+    };
   }
   return {
     worktreeName: runs[0].worktreeName,
@@ -241,6 +432,7 @@ export const ralphCmd = async (argv: ReadonlyArray<string>): Promise<Exit> => {
   const jsonOut = boolFlag(a.flags.json, false);
   const dryRunFlag = boolFlag(a.flags["dry-run"], false);
   const listResumableFlag = boolFlag(a.flags["list-resumable"], false);
+  const noPruneFlag = boolFlag(a.flags["no-prune"], false);
   const resumeFlag = boolFlag(a.flags.resume, false);
   const requireApproval = boolFlag(a.flags["require-approval"], false);
   const maxFailuresFlag = asString(a.flags["max-failures"]);
@@ -252,6 +444,21 @@ export const ralphCmd = async (argv: ReadonlyArray<string>): Promise<Exit> => {
   }
 
   const repo = await detectRepo(repoHint);
+
+  if (!resumeFlag && !dryRunFlag && !listResumableFlag && !noPruneFlag) {
+    const pruneResult = await pruneStaleWorktrees(base, repo.root);
+    if (pruneResult.pruned > 0 && !jsonOut) {
+      const summary = pruneResult.removed.map((x) =>
+        `${x.worktreeName} (${x.category}:${x.reason})`
+      ).join(", ");
+      console.error(`ralph: pruned ${pruneResult.pruned} stale worktree(s): ${summary}`);
+    }
+    if (pruneResult.skippedDirty > 0 && !jsonOut) {
+      console.error(
+        `ralph: skipped ${pruneResult.skippedDirty} stale worktree(s) with uncommitted changes`,
+      );
+    }
+  }
 
   if (listResumableFlag) {
     const runs = await listResumableRuns(base, repo.root);
@@ -275,16 +482,34 @@ export const ralphCmd = async (argv: ReadonlyArray<string>): Promise<Exit> => {
   let worktreeName: string;
   if (resumeFlag) {
     const runs = await listResumableRuns(base, repo.root);
-    const target = selectResumeTarget(worktreeFlag, runs);
+    let selectedIndex: number | undefined;
+    if (!worktreeFlag && !jsonOut && runs.length > 1 && isInteractiveTty()) {
+      console.error("ralph: multiple resumable runs found:");
+      runs.forEach((run, i) => {
+        console.error(`  ${i + 1}. ${run.worktreeName} (${run.reason}) updated ${run.updatedAt}`);
+      });
+      const rawChoice = prompt(`ralph: choose run [1-${runs.length}] (default 1):`);
+      const parsed = parseResumeSelectionIndex(rawChoice, runs.length);
+      if (parsed === null) {
+        throw new Error(`ralph: invalid selection "${(rawChoice ?? "").trim()}"`);
+      }
+      selectedIndex = parsed;
+    }
+
+    const target = selectResumeTarget(worktreeFlag, runs, selectedIndex);
     worktreeName = target.worktreeName;
-    if (target.autoSelected) {
-      console.log(
-        `ralph: auto-selected resumable worktree '${target.worktreeName}' (${target.reason})`,
-      );
-      if (target.resumableCount > 1) {
-        console.log(
-          `ralph: found ${target.resumableCount} resumable runs; use --worktree <name> to choose another`,
+    if (!jsonOut && worktreeFlag === undefined) {
+      if (target.autoSelected) {
+        console.error(
+          `ralph: auto-selected resumable worktree '${target.worktreeName}' (${target.reason})`,
         );
+        if (target.resumableCount > 1) {
+          console.error(
+            `ralph: found ${target.resumableCount} resumable runs; use --worktree <name> to choose another`,
+          );
+        }
+      } else {
+        console.error(`ralph: selected resumable worktree '${target.worktreeName}'`);
       }
     }
   } else {
@@ -413,19 +638,21 @@ export const ralphCmd = async (argv: ReadonlyArray<string>): Promise<Exit> => {
     return { code: 0 };
   }
 
-  // Print summary
-  console.log("ralph");
-  console.log(`  worktree:       ${worktreeName}`);
-  console.log(`  max-iterations: ${ralphConfig.maxIterations}`);
-  console.log(`  stories:        ${prd.userStories.length}`);
-  if (ralphConfig.qualityGates.length > 0) {
-    console.log(`  gates:          ${ralphConfig.qualityGates.map((g) => g.name).join(", ")}`);
-  }
-  if (ralphConfig.agentTimeoutMs) {
-    console.log(`  agent-timeout:  ${ralphConfig.agentTimeoutMs}ms`);
-  }
-  if (ralphConfig.gateTimeoutMs) {
-    console.log(`  gate-timeout:   ${ralphConfig.gateTimeoutMs}ms`);
+  if (!jsonOut) {
+    // Print summary
+    console.log("ralph");
+    console.log(`  worktree:       ${worktreeName}`);
+    console.log(`  max-iterations: ${ralphConfig.maxIterations}`);
+    console.log(`  stories:        ${prd.userStories.length}`);
+    if (ralphConfig.qualityGates.length > 0) {
+      console.log(`  gates:          ${ralphConfig.qualityGates.map((g) => g.name).join(", ")}`);
+    }
+    if (ralphConfig.agentTimeoutMs) {
+      console.log(`  agent-timeout:  ${ralphConfig.agentTimeoutMs}ms`);
+    }
+    if (ralphConfig.gateTimeoutMs) {
+      console.log(`  gate-timeout:   ${ralphConfig.gateTimeoutMs}ms`);
+    }
   }
 
   // Create worktree (ralph owns the worktree, delegates agent execution to macbox)
@@ -487,9 +714,9 @@ export const ralphCmd = async (argv: ReadonlyArray<string>): Promise<Exit> => {
         if (lastEv?.type === "thread_completed" && prevEv?.type === "human_input_requested") {
           const reason = (prevEv.data.reason as string) ?? "Input requested";
           const context = (prevEv.data.context as string) ?? "";
-          console.log(`ralph: human input requested: ${reason}`);
-          if (context) console.log(`  context: ${context}`);
-          console.log("  Enter your response. End with a single '.' on its own line.");
+          console.error(`ralph: human input requested: ${reason}`);
+          if (context) console.error(`  context: ${context}`);
+          console.error("  Enter your response. End with a single '.' on its own line.");
           const response = await readHumanInputResponse();
           const eventsWithoutCompleted = existingThread.events.slice(0, -1);
           const lastPhase = eventsWithoutCompleted.findLast((e) => e.type === "phase_completed");

@@ -85,6 +85,7 @@ export type RalphConfig = {
 export type GateResult = {
   readonly name: string;
   readonly exitCode: number;
+  readonly durationMs?: number;
   readonly stdout?: string;
   readonly stderr?: string;
   readonly timedOut?: boolean;
@@ -97,6 +98,7 @@ export type IterationResult = {
   readonly storyTitle: string;
   readonly agentExitCode: number;
   readonly agentStdout?: string;
+  readonly phaseDurations?: Readonly<Partial<Record<MultiAgentPhase, number>>>;
   readonly gateResults: ReadonlyArray<GateResult>;
   readonly allGatesPassed: boolean;
   readonly committed: boolean;

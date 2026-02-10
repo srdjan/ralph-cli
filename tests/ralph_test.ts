@@ -1,5 +1,6 @@
 import { assert } from "./testutil.ts";
 import {
+  buildFailureArtifactPayload,
   buildPrompt,
   detectCompletionSignal,
   executeQualityGate,
@@ -436,6 +437,8 @@ Deno.test("executeQualityGate returns timedOut for hanging gate", async () => {
   );
   assert(result.passed === false, "timed out gate should fail");
   assert(result.timedOut === true, "expected timedOut=true");
+  assert(typeof result.durationMs === "number", "expected durationMs");
+  assert((result.durationMs ?? -1) >= 0, "expected non-negative duration");
 });
 
 Deno.test("formatGateFailureSummary includes command and timeout marker", () => {
@@ -452,4 +455,66 @@ Deno.test("formatGateFailureSummary includes command and timeout marker", () => 
   assert(msg.includes("typecheck"), "expected gate name");
   assert(msg.includes("timed out"), "expected timeout marker");
   assert(msg.includes("cmd: deno check src/main.ts"), "expected command line");
+});
+
+Deno.test("buildFailureArtifactPayload captures agent/phase/gate artifacts for iteration", () => {
+  let thread = createThread(mkPrd([mkStory("US-001", 1, false)]), defaultRalphConfig);
+  thread = appendEvent(
+    thread,
+    mkEvent("iteration_started", { iteration: 2, storyId: "US-001", storyTitle: "Story US-001" }),
+  );
+  thread = appendEvent(
+    thread,
+    mkEvent("phase_completed", {
+      phase: "execute",
+      role: "agent_b",
+      agent: "codex",
+      storyId: "US-001",
+      iteration: 2,
+      exitCode: 1,
+      durationMs: 123,
+      stdout: "phase out",
+      stderr: "phase err",
+    }),
+  );
+  thread = appendEvent(
+    thread,
+    mkEvent("agent_completed", {
+      storyId: "US-001",
+      exitCode: 1,
+      durationMs: 77,
+      stdout: "agent out",
+      stderr: "agent err",
+      completionSignal: false,
+    }),
+  );
+  thread = appendEvent(
+    thread,
+    mkEvent("gate_completed", {
+      storyId: "US-001",
+      gateIndex: 0,
+      result: {
+        name: "lint",
+        exitCode: 1,
+        durationMs: 45,
+        stdout: "lint out",
+        stderr: "lint err",
+        passed: false,
+      },
+    }),
+  );
+  thread = appendEvent(
+    thread,
+    mkEvent("error", { source: "agent_invocation", message: "boom", recoverable: true }),
+  );
+
+  const payload = buildFailureArtifactPayload(thread, 2, "US-001", "agent_exit_1");
+  assert(payload.iteration === 2, "expected iteration");
+  assert(payload.storyId === "US-001", "expected storyId");
+  assert(payload.agent?.durationMs === 77, "expected agent duration");
+  assert(payload.phases.length === 1, "expected one phase");
+  assert(payload.phases[0].durationMs === 123, "expected phase duration");
+  assert(payload.gates.length === 1, "expected one gate");
+  assert(payload.gates[0].durationMs === 45, "expected gate duration");
+  assert(payload.errors.length === 1, "expected one error");
 });

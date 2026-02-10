@@ -1,8 +1,10 @@
 import { assert } from "./testutil.ts";
 import {
   buildDryRunSummary,
+  classifyStaleWorktree,
   formatResumableRuns,
   listResumableRuns,
+  parseResumeSelectionIndex,
   readHumanInputResponse,
   resolvePositionalInput,
   selectResumeTarget,
@@ -189,6 +191,25 @@ Deno.test("selectResumeTarget auto-selects latest resumable run", () => {
   assert(target.reason === "human_input", "expected selected reason");
 });
 
+Deno.test("selectResumeTarget honors explicit selected index", () => {
+  const target = selectResumeTarget(undefined, [
+    {
+      worktreeName: "ralph-9",
+      worktreePath: "/tmp/r9",
+      reason: "paused",
+      updatedAt: "2026-02-10T11:00:00.000Z",
+    },
+    {
+      worktreeName: "ralph-10",
+      worktreePath: "/tmp/r10",
+      reason: "human_input",
+      updatedAt: "2026-02-10T12:00:00.000Z",
+    },
+  ], 1);
+  assert(target.worktreeName === "ralph-10", "expected second resumable worktree");
+  assert(target.autoSelected === false, "expected explicit selection path");
+});
+
 Deno.test("selectResumeTarget throws when no resumable runs exist", () => {
   let threw = false;
   try {
@@ -199,4 +220,75 @@ Deno.test("selectResumeTarget throws when no resumable runs exist", () => {
     assert(msg.includes("no resumable runs found"), "expected helpful error message");
   }
   assert(threw, "expected error when no resumable runs exist");
+});
+
+Deno.test("parseResumeSelectionIndex uses default when empty", () => {
+  const idx = parseResumeSelectionIndex("", 3);
+  assert(idx === 0, "expected default first run");
+});
+
+Deno.test("parseResumeSelectionIndex parses 1-based choices", () => {
+  const idx = parseResumeSelectionIndex("2", 3);
+  assert(idx === 1, "expected second index");
+});
+
+Deno.test("parseResumeSelectionIndex rejects out-of-range values", () => {
+  const idx = parseResumeSelectionIndex("9", 3);
+  assert(idx === null, "expected null for invalid choice");
+});
+
+Deno.test("classifyStaleWorktree marks old terminal completion as prunable", () => {
+  const nowMs = Date.parse("2026-02-10T12:00:00.000Z");
+  const classification = classifyStaleWorktree({
+    thread: {
+      schema: "macbox.ralph.thread.v1",
+      events: [
+        { type: "thread_started", timestamp: "2026-01-01T00:00:00.000Z", data: {} },
+        {
+          type: "thread_completed",
+          timestamp: "2026-01-20T00:00:00.000Z",
+          data: { reason: "all_passed" },
+        },
+      ],
+    },
+    nowMs,
+    completedMaxAgeMs: 14 * 24 * 60 * 60 * 1000,
+    abandonedMaxAgeMs: 30 * 24 * 60 * 60 * 1000,
+  });
+  assert(classification?.category === "completed", "expected completed prune classification");
+  assert(classification?.reason === "all_passed", "expected completion reason");
+});
+
+Deno.test("classifyStaleWorktree keeps human-input completed runs", () => {
+  const nowMs = Date.parse("2026-02-10T12:00:00.000Z");
+  const classification = classifyStaleWorktree({
+    thread: {
+      schema: "macbox.ralph.thread.v1",
+      events: [
+        { type: "thread_started", timestamp: "2026-01-01T00:00:00.000Z", data: {} },
+        {
+          type: "thread_completed",
+          timestamp: "2026-01-01T00:01:00.000Z",
+          data: { reason: "human_input" },
+        },
+      ],
+    },
+    nowMs,
+    completedMaxAgeMs: 14 * 24 * 60 * 60 * 1000,
+    abandonedMaxAgeMs: 30 * 24 * 60 * 60 * 1000,
+  });
+  assert(classification === null, "expected non-prunable human-input run");
+});
+
+Deno.test("classifyStaleWorktree marks old missing-thread worktree as abandoned", () => {
+  const nowMs = Date.parse("2026-02-10T12:00:00.000Z");
+  const classification = classifyStaleWorktree({
+    thread: null,
+    worktreeUpdatedAt: "2025-12-01T00:00:00.000Z",
+    nowMs,
+    completedMaxAgeMs: 14 * 24 * 60 * 60 * 1000,
+    abandonedMaxAgeMs: 30 * 24 * 60 * 60 * 1000,
+  });
+  assert(classification?.category === "abandoned", "expected abandoned prune classification");
+  assert(classification?.reason === "missing_thread", "expected missing_thread reason");
 });
