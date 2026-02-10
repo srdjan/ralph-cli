@@ -41,6 +41,9 @@ ralph "Add a search endpoint to the API"
 ralph --resume --worktree ralph-1
 # If prompted for human input, finish your response with '.' on a new line
 
+# Resume latest paused/human-input run automatically
+ralph --resume
+
 # List resumable runs for the current repo
 ralph --list-resumable
 
@@ -63,7 +66,7 @@ ralph <prompt|prd.json> [options]
   --gate-timeout-ms <n>     Quality gate timeout in milliseconds
   --no-commit               Skip auto-commit on story pass
   --require-approval        Require human approval before committing
-  --resume                  Resume a previous run (requires --worktree)
+  --resume                  Resume a previous run (auto-selects latest if no --worktree)
   --list-resumable          List paused/human-input runs for the current repo
   --dry-run                 Preview run setup without side effects
   --worktree <name>         Named worktree

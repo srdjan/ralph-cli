@@ -5,6 +5,7 @@ import {
   listResumableRuns,
   readHumanInputResponse,
   resolvePositionalInput,
+  selectResumeTarget,
 } from "../src/ralph_cmd.ts";
 import { repoIdForRoot } from "../src/paths.ts";
 
@@ -160,4 +161,42 @@ Deno.test("buildDryRunSummary captures preview metadata", () => {
   assert(summary.action === "resume", "expected resume action");
   assert(summary.gates.length === 2, "expected gate names");
   assert(summary.prdCopyPath?.endsWith("/prd.json"), "expected prd copy path");
+});
+
+Deno.test("selectResumeTarget chooses explicit worktree when provided", () => {
+  const target = selectResumeTarget("ralph-42", []);
+  assert(target.worktreeName === "ralph-42", "expected explicit worktree");
+  assert(target.autoSelected === false, "expected explicit selection");
+});
+
+Deno.test("selectResumeTarget auto-selects latest resumable run", () => {
+  const target = selectResumeTarget(undefined, [
+    {
+      worktreeName: "ralph-8",
+      worktreePath: "/tmp/r8",
+      reason: "human_input",
+      updatedAt: "2026-02-10T12:00:00.000Z",
+    },
+    {
+      worktreeName: "ralph-7",
+      worktreePath: "/tmp/r7",
+      reason: "paused",
+      updatedAt: "2026-02-10T11:00:00.000Z",
+    },
+  ]);
+  assert(target.worktreeName === "ralph-8", "expected first resumable worktree");
+  assert(target.autoSelected, "expected auto selection");
+  assert(target.reason === "human_input", "expected selected reason");
+});
+
+Deno.test("selectResumeTarget throws when no resumable runs exist", () => {
+  let threw = false;
+  try {
+    selectResumeTarget(undefined, []);
+  } catch (err) {
+    threw = true;
+    const msg = err instanceof Error ? err.message : String(err);
+    assert(msg.includes("no resumable runs found"), "expected helpful error message");
+  }
+  assert(threw, "expected error when no resumable runs exist");
 });

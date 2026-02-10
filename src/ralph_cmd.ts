@@ -205,6 +205,35 @@ export const buildDryRunSummary = (
   prdCopyPath: args.prdCopyPath,
 });
 
+export type ResumeTarget = {
+  readonly worktreeName: string;
+  readonly autoSelected: boolean;
+  readonly resumableCount: number;
+  readonly reason?: "paused" | "human_input";
+};
+
+export const selectResumeTarget = (
+  worktreeFlag: string | undefined,
+  runs: ReadonlyArray<ResumableRun>,
+): ResumeTarget => {
+  if (worktreeFlag) {
+    return {
+      worktreeName: worktreeFlag,
+      autoSelected: false,
+      resumableCount: runs.length,
+    };
+  }
+  if (runs.length === 0) {
+    throw new Error("ralph: no resumable runs found. Use --list-resumable to inspect.");
+  }
+  return {
+    worktreeName: runs[0].worktreeName,
+    autoSelected: true,
+    resumableCount: runs.length,
+    reason: runs[0].reason,
+  };
+};
+
 export const ralphCmd = async (argv: ReadonlyArray<string>): Promise<Exit> => {
   const a = parseArgs(argv);
   const base = asString(a.flags.base) ?? defaultBaseDir();
@@ -242,12 +271,26 @@ export const ralphCmd = async (argv: ReadonlyArray<string>): Promise<Exit> => {
 
   // Resolve worktree name
   const worktreeFlag = asString(a.flags.worktree);
-  if (resumeFlag && !worktreeFlag) {
-    throw new Error("ralph: --resume requires --worktree <name>");
-  }
   const prefix = "ralph";
-  const worktreeName = worktreeFlag ??
-    await nextWorktreeName({ baseDir: base, repoRoot: repo.root, prefix });
+  let worktreeName: string;
+  if (resumeFlag) {
+    const runs = await listResumableRuns(base, repo.root);
+    const target = selectResumeTarget(worktreeFlag, runs);
+    worktreeName = target.worktreeName;
+    if (target.autoSelected) {
+      console.log(
+        `ralph: auto-selected resumable worktree '${target.worktreeName}' (${target.reason})`,
+      );
+      if (target.resumableCount > 1) {
+        console.log(
+          `ralph: found ${target.resumableCount} resumable runs; use --worktree <name> to choose another`,
+        );
+      }
+    }
+  } else {
+    worktreeName = worktreeFlag ??
+      await nextWorktreeName({ baseDir: base, repoRoot: repo.root, prefix });
+  }
   const wtPath = await worktreeDir(base, repo.root, worktreeName);
 
   // Build macbox CLI args passed to each subprocess invocation.

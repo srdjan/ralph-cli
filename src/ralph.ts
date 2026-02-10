@@ -14,7 +14,7 @@ import type {
   RalphState,
   Story,
 } from "./ralph_types.ts";
-import { defaultRalphConfig } from "./ralph_types.ts";
+import { defaultRalphConfig, PHASE_ORDER } from "./ralph_types.ts";
 import { exec } from "./exec.ts";
 import type { AgentKind } from "./ralph_types.ts";
 import { ensureDir } from "./fs.ts";
@@ -38,6 +38,14 @@ import { determineNextStep, type PhasePromptFn } from "./ralph_reducer.ts";
 // ---------------------------------------------------------------------------
 
 const isoNow = () => new Date().toISOString();
+
+const formatElapsedMs = (startedAtMs: number): string =>
+  `${Math.max(0, Date.now() - startedAtMs)}ms`;
+
+const phaseProgressLabel = (phase: MultiAgentPhase): string => {
+  const idx = PHASE_ORDER.indexOf(phase);
+  return idx >= 0 ? `${idx + 1}/${PHASE_ORDER.length}` : `?/${PHASE_ORDER.length}`;
+};
 
 const isObj = (x: unknown): x is Record<string, unknown> =>
   !!x && typeof x === "object" && !Array.isArray(x);
@@ -858,7 +866,8 @@ const runLoop = async (
             );
           }
 
-          console.error(`ralph:   phase ${phase} (${phaseAgent})`);
+          const phaseLabel = phaseProgressLabel(phase);
+          console.error(`ralph:   phase ${phaseLabel} ${phase} (${phaseAgent})`);
 
           // Emit phase_started
           thread = appendEvent(
@@ -884,6 +893,7 @@ const runLoop = async (
           env["MACBOX_RALPH_ROLE"] = role!;
 
           // Execute agent via macbox subprocess
+          const phaseStartedAtMs = Date.now();
           let agentResult: AgentExecResult;
           try {
             agentResult = await executeAgentViaMacbox({
@@ -907,6 +917,11 @@ const runLoop = async (
             console.error(`ralph: phase ${phase} agent invocation failed: ${msg}`);
             agentResult = { code: 1, stdout: "", stderr: msg };
           }
+          const phaseElapsed = formatElapsedMs(phaseStartedAtMs);
+          const phaseTimeout = agentResult.timedOut ? ", timed out" : "";
+          console.error(
+            `ralph:   phase ${phase} complete (exit ${agentResult.code}, ${phaseElapsed}${phaseTimeout})`,
+          );
 
           // Emit phase_completed
           thread = appendEvent(
@@ -973,6 +988,7 @@ const runLoop = async (
         env["MACBOX_RALPH_MAX_ITERATIONS"] = String(config.maxIterations);
 
         // Execute agent via macbox subprocess
+        const agentStartedAtMs = Date.now();
         let agentResult: AgentExecResult;
         try {
           agentResult = await executeAgentViaMacbox({
@@ -994,6 +1010,11 @@ const runLoop = async (
           console.error(`ralph: agent invocation failed: ${msg}`);
           agentResult = { code: 1, stdout: "", stderr: msg };
         }
+        const agentElapsed = formatElapsedMs(agentStartedAtMs);
+        const agentTimeout = agentResult.timedOut ? ", timed out" : "";
+        console.error(
+          `ralph:   agent complete (exit ${agentResult.code}, ${agentElapsed}${agentTimeout})`,
+        );
 
         // Check for completion signal
         const completionSignal = detectCompletionSignal(agentResult.stdout ?? "");
@@ -1012,7 +1033,6 @@ const runLoop = async (
 
         // If agent failed (no gates to run), complete iteration
         if (agentResult.code !== 0 && !completionSignal) {
-          console.error(`ralph: agent exited with code ${agentResult.code}`);
           const shouldStop = await completeFailedIteration(
             story.id,
             `agent_exit_${agentResult.code}`,
@@ -1051,6 +1071,8 @@ const runLoop = async (
       // -------------------------------------------------------------------
       case "run_gate": {
         const { gate, storyId, gateIndex } = intent;
+        const gateTotal = config.qualityGates.length;
+        console.error(`ralph:   gate ${gateIndex + 1}/${gateTotal} '${gate.name}'`);
 
         thread = appendEvent(
           thread,
@@ -1061,7 +1083,9 @@ const runLoop = async (
           }),
         );
 
+        const gateStartedAtMs = Date.now();
         const result = await executeQualityGate(gate, worktreePath, config.gateTimeoutMs);
+        const gateElapsed = formatElapsedMs(gateStartedAtMs);
         iterationGateResults.push(result);
 
         thread = appendEvent(
@@ -1074,6 +1098,8 @@ const runLoop = async (
         );
 
         if (!result.passed) {
+          const timeoutSuffix = result.timedOut ? ", timed out" : "";
+          console.error(`ralph:   gate '${gate.name}' failed (${gateElapsed}${timeoutSuffix})`);
           console.error(formatGateFailureSummary(gate, result));
           if (!gate.continueOnFail) {
             const shouldStop = await completeFailedIteration(
@@ -1083,6 +1109,9 @@ const runLoop = async (
             if (shouldStop) break;
             continue;
           }
+          console.error(`ralph:   continuing despite '${gate.name}' failure (continueOnFail=true)`);
+        } else {
+          console.error(`ralph:   gate '${gate.name}' passed (${gateElapsed})`);
         }
 
         // Check if all gates done (reducer will handle more gates or proceed)
