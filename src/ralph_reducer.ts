@@ -1,13 +1,7 @@
 // Ralph reducer - pure function that determines the next orchestration action.
 // Given a Thread (event log), returns a RalphIntent describing what to do next.
 
-import type {
-  MultiAgentPhase,
-  AgentRole,
-  QualityGate,
-  RalphConfig,
-  Story,
-} from "./ralph_types.ts";
+import type { AgentRole, MultiAgentPhase, QualityGate, RalphConfig, Story } from "./ralph_types.ts";
 import { PHASE_ORDER, PHASE_TO_ROLE } from "./ralph_types.ts";
 import type { AgentKind } from "./ralph_types.ts";
 import { selectNextStory } from "./ralph.ts";
@@ -32,19 +26,33 @@ import type { Prd } from "./ralph_types.ts";
 
 export type RalphIntent =
   | {
-      readonly kind: "run_agent";
-      readonly story: Story;
-      readonly prompt: string;
-      readonly iteration: number;
-      readonly phase?: MultiAgentPhase;
-      readonly role?: AgentRole;
-      readonly agent?: AgentKind;
-    }
-  | { readonly kind: "run_gate"; readonly gate: QualityGate; readonly storyId: string; readonly gateIndex: number }
+    readonly kind: "run_agent";
+    readonly story: Story;
+    readonly prompt: string;
+    readonly iteration: number;
+    readonly phase?: MultiAgentPhase;
+    readonly role?: AgentRole;
+    readonly agent?: AgentKind;
+  }
+  | {
+    readonly kind: "run_gate";
+    readonly gate: QualityGate;
+    readonly storyId: string;
+    readonly gateIndex: number;
+  }
+  | { readonly kind: "fail_iteration"; readonly storyId: string; readonly reason: string }
   | { readonly kind: "commit"; readonly storyId: string; readonly storyTitle: string }
   | { readonly kind: "mark_passed"; readonly storyId: string }
   | { readonly kind: "request_human_input"; readonly reason: string; readonly context: string }
-  | { readonly kind: "complete"; readonly reason: "all_passed" | "max_iterations" | "completion_signal" | "human_input" | "paused" }
+  | {
+    readonly kind: "complete";
+    readonly reason:
+      | "all_passed"
+      | "max_iterations"
+      | "completion_signal"
+      | "human_input"
+      | "paused";
+  }
   | { readonly kind: "wait_delay" };
 
 /**
@@ -163,7 +171,15 @@ export const determineNextStep = (
       const story = selectNextStory(prd);
       if (!story) return { kind: "complete", reason: "all_passed" };
       if (isMultiAgent) {
-        return phaseIntent(story, iteration, "brainstorm", config, thread, buildPhasePromptFn!, prd);
+        return phaseIntent(
+          story,
+          iteration,
+          "brainstorm",
+          config,
+          thread,
+          buildPhasePromptFn!,
+          prd,
+        );
       }
       const prompt = buildPromptFn(prd, story, iteration);
       return { kind: "run_agent", story, prompt, iteration };
@@ -177,7 +193,15 @@ export const determineNextStep = (
       const story = prd.userStories.find((s) => s.id === storyId);
       if (!story) return { kind: "complete", reason: "all_passed" };
       if (isMultiAgent) {
-        return phaseIntent(story, iteration, "brainstorm", config, thread, buildPhasePromptFn!, prd);
+        return phaseIntent(
+          story,
+          iteration,
+          "brainstorm",
+          config,
+          thread,
+          buildPhasePromptFn!,
+          prd,
+        );
       }
       const prompt = buildPromptFn(prd, story, iteration);
       return { kind: "run_agent", story, prompt, iteration };
@@ -263,8 +287,14 @@ export const determineNextStep = (
       if (!story) return { kind: "complete", reason: "all_passed" };
 
       // Execution phases (execute, incorporate_aar): failure means iteration failed
-      if (exitCode !== 0 && (completedPhase === "execute" || completedPhase === "incorporate_aar")) {
-        return { kind: "wait_delay" }; // signals iteration failure
+      if (
+        exitCode !== 0 && (completedPhase === "execute" || completedPhase === "incorporate_aar")
+      ) {
+        return {
+          kind: "fail_iteration",
+          storyId,
+          reason: `phase_${completedPhase}_failed`,
+        };
       }
 
       // Advisory phases (brainstorm, clarify, plan): failure retries once, then skips to execute
@@ -272,7 +302,15 @@ export const determineNextStep = (
         const retries = phaseCompletionCount(thread, completedPhase);
         if (retries <= 1) {
           // Retry the same phase
-          return phaseIntent(story, iteration, completedPhase, config, thread, buildPhasePromptFn!, prd);
+          return phaseIntent(
+            story,
+            iteration,
+            completedPhase,
+            config,
+            thread,
+            buildPhasePromptFn!,
+            prd,
+          );
         }
         // Skip to execute phase with whatever context exists
         return phaseIntent(story, iteration, "execute", config, thread, buildPhasePromptFn!, prd);
@@ -314,26 +352,39 @@ export const determineNextStep = (
       if (!gatePassed) {
         const gate = config.qualityGates.find((g) => g.name === gateName);
         if (!gate?.continueOnFail) {
-          return { kind: "wait_delay" };
+          return {
+            kind: "fail_iteration",
+            storyId,
+            reason: `gate_failed:${gateName}`,
+          };
         }
       }
 
       const nextIdx = gateIndex + 1;
       if (nextIdx < config.qualityGates.length) {
-        return { kind: "run_gate", gate: config.qualityGates[nextIdx], storyId, gateIndex: nextIdx };
+        return {
+          kind: "run_gate",
+          gate: config.qualityGates[nextIdx],
+          storyId,
+          gateIndex: nextIdx,
+        };
       }
 
       const lastIterStart = lastEventOfType(thread, "iteration_started");
       const lastIterIdx = lastIterStart ? thread.events.indexOf(lastIterStart) : 0;
       const currentGateEvents = thread.events.slice(lastIterIdx).filter(
-        (e) => e.type === "gate_completed"
+        (e) => e.type === "gate_completed",
       );
       const allPassed = currentGateEvents.every(
-        (e) => (e.data.result as { passed: boolean })?.passed
+        (e) => (e.data.result as { passed: boolean })?.passed,
       );
 
       if (!allPassed) {
-        return { kind: "wait_delay" };
+        return {
+          kind: "fail_iteration",
+          storyId,
+          reason: "one_or_more_gates_failed",
+        };
       }
 
       if (config.requireApprovalBeforeCommit) {
@@ -356,6 +407,14 @@ export const determineNextStep = (
     // -----------------------------------------------------------------------
     case "commit_completed": {
       const storyId = last.data.storyId as string;
+      const success = (last.data.success as boolean) ?? false;
+      if (!success) {
+        return {
+          kind: "fail_iteration",
+          storyId,
+          reason: "commit_failed",
+        };
+      }
       return { kind: "mark_passed", storyId };
     }
 
@@ -385,7 +444,15 @@ export const determineNextStep = (
 
       const nextIter = completedCount + 1;
       if (isMultiAgent) {
-        return phaseIntent(story, nextIter, "brainstorm", config, thread, buildPhasePromptFn!, updatedPrd);
+        return phaseIntent(
+          story,
+          nextIter,
+          "brainstorm",
+          config,
+          thread,
+          buildPhasePromptFn!,
+          updatedPrd,
+        );
       }
       const prompt = buildPromptFn(updatedPrd, story, nextIter);
       return { kind: "run_agent", story, prompt, iteration: nextIter };
@@ -406,7 +473,15 @@ export const determineNextStep = (
         // Resume from last completed phase
         const lastPhase = last.data.resumeFromPhase as MultiAgentPhase | undefined;
         const resumePhase = lastPhase ? nextPhase(lastPhase) ?? "brainstorm" : "brainstorm";
-        return phaseIntent(story, nextIter, resumePhase, config, thread, buildPhasePromptFn!, updatedPrd);
+        return phaseIntent(
+          story,
+          nextIter,
+          resumePhase,
+          config,
+          thread,
+          buildPhasePromptFn!,
+          updatedPrd,
+        );
       }
       const prompt = buildPromptFn(updatedPrd, story, nextIter);
       return { kind: "run_agent", story, prompt, iteration: nextIter };
@@ -416,7 +491,11 @@ export const determineNextStep = (
     // Thread already completed
     // -----------------------------------------------------------------------
     case "thread_completed":
-      return { kind: "complete", reason: (last.data.reason as RalphIntent["kind"] extends "complete" ? "all_passed" : "all_passed") ?? "all_passed" };
+      return {
+        kind: "complete",
+        reason: (last.data.reason as RalphIntent["kind"] extends "complete" ? "all_passed"
+          : "all_passed") ?? "all_passed",
+      };
 
     // -----------------------------------------------------------------------
     // Error events

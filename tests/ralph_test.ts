@@ -1,14 +1,16 @@
 import { assert } from "./testutil.ts";
 import {
-  selectNextStory,
-  detectCompletionSignal,
-  promptToPrd,
-  validatePrd,
-  parseRalphConfig,
   buildPrompt,
+  detectCompletionSignal,
+  parseRalphConfig,
+  promptToPrd,
+  resumeRalphLoop,
+  selectNextStory,
+  validatePrd,
 } from "../src/ralph.ts";
 import type { Prd, Story } from "../src/ralph_types.ts";
 import { defaultRalphConfig } from "../src/ralph_types.ts";
+import { appendEvent, createThread, mkEvent } from "../src/ralph_thread.ts";
 
 // ---------------------------------------------------------------------------
 // selectNextStory
@@ -315,4 +317,32 @@ Deno.test("buildPrompt includes completion signal instructions", () => {
   const prd = mkPrd([story]);
   const prompt = buildPrompt(prd, story, "", 1, defaultRalphConfig);
   assert(prompt.includes("<promise>COMPLETE</promise>"), "expected completion signal instruction");
+});
+
+Deno.test("resumeRalphLoop continues from paused thread instead of returning paused state", async () => {
+  const tempDir = await Deno.makeTempDir({ prefix: "ralph-resume-paused-" });
+  try {
+    const worktreePath = `${tempDir}/worktree`;
+    const ralphDir = `${worktreePath}/.macbox/ralph`;
+    await Deno.mkdir(ralphDir, { recursive: true });
+
+    const prd: Prd = mkPrd([mkStory("US-001", 1, true)]);
+    const pausedThread = appendEvent(
+      createThread(prd, defaultRalphConfig),
+      mkEvent("thread_completed", { reason: "paused" }),
+    );
+    await Deno.writeTextFile(`${ralphDir}/thread.json`, JSON.stringify(pausedThread, null, 2));
+
+    const state = await resumeRalphLoop({
+      prd,
+      config: defaultRalphConfig,
+      worktreePath,
+      repoRoot: worktreePath,
+      macboxArgs: [],
+    });
+
+    assert(state.terminationReason === "all_passed", "expected resumed run to continue and finish");
+  } finally {
+    await Deno.remove(tempDir, { recursive: true });
+  }
 });

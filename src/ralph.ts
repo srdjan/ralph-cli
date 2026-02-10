@@ -21,13 +21,13 @@ import { exec } from "./exec.ts";
 import type { AgentKind } from "./ralph_types.ts";
 import { ensureDir } from "./fs.ts";
 import { pathJoin } from "./os.ts";
-import type { RalphThread, RalphEvent } from "./ralph_thread.ts";
+import type { RalphEvent, RalphThread } from "./ralph_thread.ts";
 import {
   appendEvent,
   createThread,
+  loadThread,
   mkEvent,
   persistThread,
-  loadThread,
   serializeForPrompt,
   threadToPrd,
   threadToProgress,
@@ -107,15 +107,14 @@ export const parseRalphConfig = (raw: unknown): RalphConfig => {
   const commitOnPass = typeof raw.commitOnPass === "boolean"
     ? raw.commitOnPass
     : defaultRalphConfig.commitOnPass;
-  const promptTemplate = typeof raw.promptTemplate === "string"
-    ? raw.promptTemplate
-    : undefined;
+  const promptTemplate = typeof raw.promptTemplate === "string" ? raw.promptTemplate : undefined;
   const requireApprovalBeforeCommit = typeof raw.requireApprovalBeforeCommit === "boolean"
     ? raw.requireApprovalBeforeCommit
     : undefined;
-  const maxConsecutiveFailures = typeof raw.maxConsecutiveFailures === "number" && raw.maxConsecutiveFailures > 0
-    ? raw.maxConsecutiveFailures
-    : undefined;
+  const maxConsecutiveFailures =
+    typeof raw.maxConsecutiveFailures === "number" && raw.maxConsecutiveFailures > 0
+      ? raw.maxConsecutiveFailures
+      : undefined;
 
   const qualityGates: QualityGate[] = [];
   if (Array.isArray(raw.qualityGates)) {
@@ -134,12 +133,16 @@ export const parseRalphConfig = (raw: unknown): RalphConfig => {
   const rawMulti = isObj(raw.multiAgent) ? raw.multiAgent : undefined;
   const multiAgent: MultiAgentConfig | undefined = rawMulti && rawMulti.enabled
     ? {
-        enabled: true,
-        agentA: (typeof rawMulti.agentA === "string" && isAgentKind(rawMulti.agentA)) ? rawMulti.agentA : "claude",
-        agentB: (typeof rawMulti.agentB === "string" && isAgentKind(rawMulti.agentB)) ? rawMulti.agentB : "codex",
-        cmdA: typeof rawMulti.cmdA === "string" ? rawMulti.cmdA : undefined,
-        cmdB: typeof rawMulti.cmdB === "string" ? rawMulti.cmdB : undefined,
-      }
+      enabled: true,
+      agentA: (typeof rawMulti.agentA === "string" && isAgentKind(rawMulti.agentA))
+        ? rawMulti.agentA
+        : "claude",
+      agentB: (typeof rawMulti.agentB === "string" && isAgentKind(rawMulti.agentB))
+        ? rawMulti.agentB
+        : "codex",
+      cmdA: typeof rawMulti.cmdA === "string" ? rawMulti.cmdA : undefined,
+      cmdB: typeof rawMulti.cmdB === "string" ? rawMulti.cmdB : undefined,
+    }
     : undefined;
 
   return {
@@ -183,9 +186,7 @@ export const buildPrompt = (
 
   const notesSection = story.notes ? `\nNotes: ${story.notes}\n` : "";
 
-  const progressSection = progress.trim().length > 0
-    ? progress.trim()
-    : "No previous iterations.";
+  const progressSection = progress.trim().length > 0 ? progress.trim() : "No previous iterations.";
 
   return `You are an autonomous coding agent working on: ${prd.project}
 Project description: ${prd.description}
@@ -290,12 +291,18 @@ This is iteration ${iteration} of ${config.maxIterations}.`;
 // ---------------------------------------------------------------------------
 
 const PHASE_ROLE_DESCRIPTIONS: Record<MultiAgentPhase, string> = {
-  brainstorm: "You are Agent-A in a multi-agent coding pipeline. Your role is to BRAINSTORM approaches for implementing this story. Do NOT write code yet.",
-  clarify: "You are Agent-B reviewing a brainstorm from Agent-A. Your role is to CLARIFY by identifying gaps, asking questions, and refining the approach. Do NOT write code yet.",
-  plan: "You are Agent-A creating a DETAILED IMPLEMENTATION PLAN. You have your brainstorm and Agent-B's review. Produce a step-by-step plan that Agent-B will follow.",
-  execute: "You are Agent-B implementing a plan created by Agent-A. Follow the plan precisely and write all necessary code.",
-  aar: "You are Agent-A conducting an After Action Review of Agent-B's implementation. Review the code changes against the plan and acceptance criteria. Do NOT modify code.",
-  incorporate_aar: "You are Agent-B refining your implementation based on Agent-A's After Action Review. Apply the fixes identified.",
+  brainstorm:
+    "You are Agent-A in a multi-agent coding pipeline. Your role is to BRAINSTORM approaches for implementing this story. Do NOT write code yet.",
+  clarify:
+    "You are Agent-B reviewing a brainstorm from Agent-A. Your role is to CLARIFY by identifying gaps, asking questions, and refining the approach. Do NOT write code yet.",
+  plan:
+    "You are Agent-A creating a DETAILED IMPLEMENTATION PLAN. You have your brainstorm and Agent-B's review. Produce a step-by-step plan that Agent-B will follow.",
+  execute:
+    "You are Agent-B implementing a plan created by Agent-A. Follow the plan precisely and write all necessary code.",
+  aar:
+    "You are Agent-A conducting an After Action Review of Agent-B's implementation. Review the code changes against the plan and acceptance criteria. Do NOT modify code.",
+  incorporate_aar:
+    "You are Agent-B refining your implementation based on Agent-A's After Action Review. Apply the fixes identified.",
 };
 
 const PHASE_INSTRUCTIONS: Record<MultiAgentPhase, string> = {
@@ -371,8 +378,8 @@ export const buildPhasePrompt: PhasePromptFn = (
 
   const priorContext = priorPhaseOutputs.length > 0
     ? priorPhaseOutputs.map((p) =>
-        `<phase-output phase="${p.phase}">\n${truncatePhaseOutput(p.output)}\n</phase-output>`
-      ).join("\n\n")
+      `<phase-output phase="${p.phase}">\n${truncatePhaseOutput(p.output)}\n</phase-output>`
+    ).join("\n\n")
     : "";
 
   return `${roleDescription}
@@ -462,14 +469,15 @@ const updatePrdFile = async (prdPath: string, storyId: string): Promise<Prd> => 
   return validatePrd(raw);
 };
 
-const allStoriesPassed = (prd: Prd): boolean =>
-  prd.userStories.every((s) => s.passes);
+const allStoriesPassed = (prd: Prd): boolean => prd.userStories.every((s) => s.passes);
 
 const truncateProgress = (progress: string, maxEntries: number): string => {
   const entries = progress.split(/^---$/m).filter((e) => e.trim().length > 0);
   if (entries.length <= maxEntries) return progress;
   const kept = entries.slice(-maxEntries);
-  return `[${entries.length - maxEntries} earlier iteration(s) omitted]\n---\n${kept.join("---\n")}---\n`;
+  return `[${entries.length - maxEntries} earlier iteration(s) omitted]\n---\n${
+    kept.join("---\n")
+  }---\n`;
 };
 
 // ---------------------------------------------------------------------------
@@ -512,8 +520,14 @@ export const executeAgentViaMacbox = async (
     const filtered: string[] = [];
     let skipNext = false;
     for (const arg of args.macboxArgs) {
-      if (skipNext) { skipNext = false; continue; }
-      if (arg === "--cmd") { skipNext = true; continue; }
+      if (skipNext) {
+        skipNext = false;
+        continue;
+      }
+      if (arg === "--cmd") {
+        skipNext = true;
+        continue;
+      }
       filtered.push(arg);
     }
     cliArgs.push("--cmd", args.cmdOverride, ...filtered);
@@ -570,7 +584,6 @@ export const executeCommit = async (
   worktreePath: string,
   storyId: string,
   storyTitle: string,
-  prdPath: string,
 ): Promise<{ success: boolean; message: string }> => {
   await exec(["git", "add", "-A"], { cwd: worktreePath });
   const commitMsg = `feat: ${storyId} - ${storyTitle}`;
@@ -580,11 +593,6 @@ export const executeCommit = async (
   if (commitResult.code !== 0) {
     return { success: false, message: commitResult.stderr ?? "commit failed" };
   }
-  // Commit the updated prd.json too (will be updated by caller)
-  await exec(["git", "add", prdPath], { cwd: worktreePath });
-  await exec(["git", "commit", "-m", `chore: mark ${storyId} as passed`], {
-    cwd: worktreePath,
-  });
   return { success: true, message: "committed" };
 };
 
@@ -604,8 +612,12 @@ export type RalphRunArgs = {
 /** Signal set by SIGINT handler to pause the loop. */
 let pauseRequested = false;
 
-export const requestPause = () => { pauseRequested = true; };
-export const clearPause = () => { pauseRequested = false; };
+export const requestPause = () => {
+  pauseRequested = true;
+};
+export const clearPause = () => {
+  pauseRequested = false;
+};
 
 /** Run the reducer dispatch loop from a given Thread. */
 const runLoop = async (
@@ -670,23 +682,29 @@ const runLoop = async (
             console.error(
               `ralph: iteration ${iteration}/${config.maxIterations} - story ${story.id}: ${story.title}`,
             );
-            thread = appendEvent(thread, mkEvent("iteration_started", {
-              iteration,
-              storyId: story.id,
-              storyTitle: story.title,
-            }));
+            thread = appendEvent(
+              thread,
+              mkEvent("iteration_started", {
+                iteration,
+                storyId: story.id,
+                storyTitle: story.title,
+              }),
+            );
           }
 
           console.error(`ralph:   phase ${phase} (${phaseAgent})`);
 
           // Emit phase_started
-          thread = appendEvent(thread, mkEvent("phase_started", {
-            phase,
-            role,
-            agent: phaseAgent,
-            storyId: story.id,
-            iteration,
-          }));
+          thread = appendEvent(
+            thread,
+            mkEvent("phase_started", {
+              phase,
+              role,
+              agent: phaseAgent,
+              storyId: story.id,
+              iteration,
+            }),
+          );
 
           // Resolve --cmd override for this agent (multi-agent may use different executables)
           const cmdOverride = resolvePhaseCmd(phaseAgent, config.multiAgent);
@@ -710,36 +728,45 @@ const runLoop = async (
             });
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
-            thread = appendEvent(thread, mkEvent("error", {
-              source: "phase_agent_invocation",
-              message: msg,
-              recoverable: true,
-              phase,
-            }));
+            thread = appendEvent(
+              thread,
+              mkEvent("error", {
+                source: "phase_agent_invocation",
+                message: msg,
+                recoverable: true,
+                phase,
+              }),
+            );
             console.error(`ralph: phase ${phase} agent invocation failed: ${msg}`);
             agentResult = { code: 1, stdout: "", stderr: msg };
           }
 
           // Emit phase_completed
-          thread = appendEvent(thread, mkEvent("phase_completed", {
-            phase,
-            role,
-            agent: phaseAgent,
-            storyId: story.id,
-            iteration,
-            exitCode: agentResult.code,
-            stdout: agentResult.stdout,
-            stderr: agentResult.stderr,
-          }));
+          thread = appendEvent(
+            thread,
+            mkEvent("phase_completed", {
+              phase,
+              role,
+              agent: phaseAgent,
+              storyId: story.id,
+              iteration,
+              exitCode: agentResult.code,
+              stdout: agentResult.stdout,
+              stderr: agentResult.stderr,
+            }),
+          );
 
           // If execution phases fail, complete iteration as failed
           if (agentResult.code !== 0 && (phase === "execute" || phase === "incorporate_aar")) {
             console.error(`ralph: phase ${phase} failed (exit ${agentResult.code})`);
-            thread = appendEvent(thread, mkEvent("iteration_completed", {
-              iteration,
-              storyId: story.id,
-              allGatesPassed: false,
-            }));
+            thread = appendEvent(
+              thread,
+              mkEvent("iteration_completed", {
+                iteration,
+                storyId: story.id,
+                allGatesPassed: false,
+              }),
+            );
 
             if (currentStory) {
               await appendProgressFile(ralphDir, iteration, currentStory, [], false);
@@ -767,17 +794,23 @@ const runLoop = async (
         );
 
         // Append iteration_started
-        thread = appendEvent(thread, mkEvent("iteration_started", {
-          iteration,
-          storyId: story.id,
-          storyTitle: story.title,
-        }));
+        thread = appendEvent(
+          thread,
+          mkEvent("iteration_started", {
+            iteration,
+            storyId: story.id,
+            storyTitle: story.title,
+          }),
+        );
 
         // Append agent_dispatched
-        thread = appendEvent(thread, mkEvent("agent_dispatched", {
-          storyId: story.id,
-          iteration,
-        }));
+        thread = appendEvent(
+          thread,
+          mkEvent("agent_dispatched", {
+            storyId: story.id,
+            iteration,
+          }),
+        );
 
         // Build env vars for this iteration
         const env: Record<string, string> = {};
@@ -795,11 +828,14 @@ const runLoop = async (
           });
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
-          thread = appendEvent(thread, mkEvent("error", {
-            source: "agent_invocation",
-            message: msg,
-            recoverable: true,
-          }));
+          thread = appendEvent(
+            thread,
+            mkEvent("error", {
+              source: "agent_invocation",
+              message: msg,
+              recoverable: true,
+            }),
+          );
           console.error(`ralph: agent invocation failed: ${msg}`);
           agentResult = { code: 1, stdout: "", stderr: msg };
         }
@@ -808,22 +844,28 @@ const runLoop = async (
         const completionSignal = detectCompletionSignal(agentResult.stdout ?? "");
 
         // Append agent_completed
-        thread = appendEvent(thread, mkEvent("agent_completed", {
-          storyId: story.id,
-          exitCode: agentResult.code,
-          stdout: agentResult.stdout,
-          stderr: agentResult.stderr,
-          completionSignal,
-        }));
+        thread = appendEvent(
+          thread,
+          mkEvent("agent_completed", {
+            storyId: story.id,
+            exitCode: agentResult.code,
+            stdout: agentResult.stdout,
+            stderr: agentResult.stderr,
+            completionSignal,
+          }),
+        );
 
         // If agent failed (no gates to run), complete iteration
         if (agentResult.code !== 0 && !completionSignal) {
           console.error(`ralph: agent exited with code ${agentResult.code}`);
-          thread = appendEvent(thread, mkEvent("iteration_completed", {
-            iteration,
-            storyId: story.id,
-            allGatesPassed: false,
-          }));
+          thread = appendEvent(
+            thread,
+            mkEvent("iteration_completed", {
+              iteration,
+              storyId: story.id,
+              allGatesPassed: false,
+            }),
+          );
 
           // Write backward-compat files
           await appendProgressFile(ralphDir, iteration, story, [], false);
@@ -839,14 +881,20 @@ const runLoop = async (
 
         // If completion signal, complete iteration and break
         if (completionSignal) {
-          thread = appendEvent(thread, mkEvent("iteration_completed", {
-            iteration,
-            storyId: story.id,
-            allGatesPassed: true,
-          }));
-          thread = appendEvent(thread, mkEvent("thread_completed", {
-            reason: "completion_signal",
-          }));
+          thread = appendEvent(
+            thread,
+            mkEvent("iteration_completed", {
+              iteration,
+              storyId: story.id,
+              allGatesPassed: true,
+            }),
+          );
+          thread = appendEvent(
+            thread,
+            mkEvent("thread_completed", {
+              reason: "completion_signal",
+            }),
+          );
           await appendProgressFile(ralphDir, iteration, story, [], false);
           await persistState(ralphDir, threadToState(thread));
           await persistThread(ralphDir, thread);
@@ -862,20 +910,26 @@ const runLoop = async (
       case "run_gate": {
         const { gate, storyId, gateIndex } = intent;
 
-        thread = appendEvent(thread, mkEvent("gate_started", {
-          storyId,
-          gateName: gate.name,
-          gateIndex,
-        }));
+        thread = appendEvent(
+          thread,
+          mkEvent("gate_started", {
+            storyId,
+            gateName: gate.name,
+            gateIndex,
+          }),
+        );
 
         const result = await executeQualityGate(gate, worktreePath);
         iterationGateResults.push(result);
 
-        thread = appendEvent(thread, mkEvent("gate_completed", {
-          storyId,
-          gateIndex,
-          result,
-        }));
+        thread = appendEvent(
+          thread,
+          mkEvent("gate_completed", {
+            storyId,
+            gateIndex,
+            result,
+          }),
+        );
 
         if (!result.passed) {
           console.error(`ralph: gate '${gate.name}' failed (exit ${result.exitCode})`);
@@ -883,14 +937,23 @@ const runLoop = async (
             // Gate failed, non-continuable: complete the iteration as failed
             const iterEvent = thread.events.findLast((e) => e.type === "iteration_started");
             const iteration = (iterEvent?.data.iteration as number) ?? 1;
-            thread = appendEvent(thread, mkEvent("iteration_completed", {
-              iteration,
-              storyId,
-              allGatesPassed: false,
-            }));
+            thread = appendEvent(
+              thread,
+              mkEvent("iteration_completed", {
+                iteration,
+                storyId,
+                allGatesPassed: false,
+              }),
+            );
 
             if (currentStory) {
-              await appendProgressFile(ralphDir, iteration, currentStory, iterationGateResults, false);
+              await appendProgressFile(
+                ralphDir,
+                iteration,
+                currentStory,
+                iterationGateResults,
+                false,
+              );
             }
             await persistState(ralphDir, threadToState(thread));
             await persistThread(ralphDir, thread);
@@ -909,36 +972,130 @@ const runLoop = async (
       }
 
       // -------------------------------------------------------------------
+      case "fail_iteration": {
+        const { storyId, reason } = intent;
+        const iterEvent = thread.events.findLast((e) => e.type === "iteration_started");
+        const iteration = (iterEvent?.data.iteration as number) ?? 1;
+
+        thread = appendEvent(
+          thread,
+          mkEvent("iteration_completed", {
+            iteration,
+            storyId,
+            allGatesPassed: false,
+            reason,
+          }),
+        );
+
+        const prd = threadToPrd(thread);
+        const storyForProgress = currentStory ?? prd.userStories.find((s) => s.id === storyId) ??
+          null;
+        if (storyForProgress) {
+          await appendProgressFile(
+            ralphDir,
+            iteration,
+            storyForProgress,
+            iterationGateResults,
+            false,
+          );
+        }
+        await persistState(ralphDir, threadToState(thread));
+        await persistThread(ralphDir, thread);
+
+        if (config.delayBetweenIterationsMs > 0) {
+          await new Promise((r) => setTimeout(r, config.delayBetweenIterationsMs));
+        }
+        continue;
+      }
+
+      // -------------------------------------------------------------------
       case "commit": {
         const { storyId, storyTitle } = intent;
+        let commitError: string | null = null;
 
         try {
-          const commitResult = await executeCommit(worktreePath, storyId, storyTitle, prdPath);
+          // Persist story pass marker to prd.json before committing so status and
+          // code changes are captured atomically in one commit.
+          await updatePrdFile(prdPath, storyId);
+          const commitResult = await executeCommit(worktreePath, storyId, storyTitle);
           if (commitResult.success) {
             iterationCommitted = true;
-            await updatePrdFile(prdPath, storyId);
           } else {
-            thread = appendEvent(thread, mkEvent("error", {
-              source: "commit",
-              message: commitResult.message,
-              recoverable: true,
-            }));
-            console.error(`ralph: git commit failed: ${commitResult.message}`);
+            commitError = commitResult.message;
           }
         } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          thread = appendEvent(thread, mkEvent("error", {
-            source: "commit",
-            message: msg,
-            recoverable: true,
-          }));
-          console.error(`ralph: commit error: ${msg}`);
+          commitError = err instanceof Error ? err.message : String(err);
         }
 
-        thread = appendEvent(thread, mkEvent("commit_completed", {
-          storyId,
-          success: iterationCommitted,
-        }));
+        if (commitError) {
+          thread = appendEvent(
+            thread,
+            mkEvent("error", {
+              source: "commit",
+              message: commitError,
+              recoverable: true,
+            }),
+          );
+          console.error(`ralph: git commit failed: ${commitError}`);
+        }
+
+        thread = appendEvent(
+          thread,
+          mkEvent("commit_completed", {
+            storyId,
+            success: iterationCommitted,
+          }),
+        );
+
+        // On failed commit, finish the iteration as failed immediately so the
+        // loop can move to the next retry iteration.
+        if (!iterationCommitted) {
+          // Best-effort rollback of the pre-commit prd.json mutation so disk
+          // state remains aligned with the event log on commit failure.
+          try {
+            const expectedPrd = threadToPrd(thread);
+            await Deno.writeTextFile(prdPath, JSON.stringify(expectedPrd, null, 2) + "\n");
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            thread = appendEvent(
+              thread,
+              mkEvent("error", {
+                source: "commit",
+                message: `failed to rollback prd.json after commit failure: ${msg}`,
+                recoverable: true,
+              }),
+            );
+            console.error(`ralph: failed to rollback prd.json after commit failure: ${msg}`);
+          }
+
+          const iterEvent = thread.events.findLast((e) => e.type === "iteration_started");
+          const iteration = (iterEvent?.data.iteration as number) ?? 1;
+          thread = appendEvent(
+            thread,
+            mkEvent("iteration_completed", {
+              iteration,
+              storyId,
+              allGatesPassed: false,
+            }),
+          );
+
+          if (currentStory) {
+            await appendProgressFile(
+              ralphDir,
+              iteration,
+              currentStory,
+              iterationGateResults,
+              false,
+            );
+          }
+          await persistState(ralphDir, threadToState(thread));
+          await persistThread(ralphDir, thread);
+
+          if (config.delayBetweenIterationsMs > 0) {
+            await new Promise((r) => setTimeout(r, config.delayBetweenIterationsMs));
+          }
+          continue;
+        }
 
         await persistThread(ralphDir, thread);
         continue;
@@ -954,11 +1111,14 @@ const runLoop = async (
             await updatePrdFile(prdPath, storyId);
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
-            thread = appendEvent(thread, mkEvent("error", {
-              source: "mark_passed",
-              message: msg,
-              recoverable: true,
-            }));
+            thread = appendEvent(
+              thread,
+              mkEvent("error", {
+                source: "mark_passed",
+                message: msg,
+                recoverable: true,
+              }),
+            );
             console.error(`ralph: failed to update prd.json: ${msg}`);
           }
         }
@@ -968,15 +1128,24 @@ const runLoop = async (
         // Complete the iteration
         const iterEvent = thread.events.findLast((e) => e.type === "iteration_started");
         const iteration = (iterEvent?.data.iteration as number) ?? 1;
-        thread = appendEvent(thread, mkEvent("iteration_completed", {
-          iteration,
-          storyId,
-          allGatesPassed: true,
-        }));
+        thread = appendEvent(
+          thread,
+          mkEvent("iteration_completed", {
+            iteration,
+            storyId,
+            allGatesPassed: true,
+          }),
+        );
 
         // Write backward-compat files
         if (currentStory) {
-          await appendProgressFile(ralphDir, iteration, currentStory, iterationGateResults, iterationCommitted);
+          await appendProgressFile(
+            ralphDir,
+            iteration,
+            currentStory,
+            iterationGateResults,
+            iterationCommitted,
+          );
         }
         await persistState(ralphDir, threadToState(thread));
         await persistThread(ralphDir, thread);
@@ -1057,7 +1226,16 @@ export const resumeRalphLoop = async (args: RalphRunArgs): Promise<RalphState> =
   // If thread is already completed, return the derived state
   const lastEv = thread.events.at(-1);
   if (lastEv?.type === "thread_completed") {
-    return threadToState(thread);
+    const reason = lastEv.data.reason as string | undefined;
+    if (reason !== "paused") {
+      return threadToState(thread);
+    }
+    // Reopen paused thread and continue from the pre-pause event stream.
+    const resumedThread: RalphThread = {
+      schema: thread.schema,
+      events: thread.events.slice(0, -1),
+    };
+    return runLoop(resumedThread, args);
   }
 
   return runLoop(thread, args);
